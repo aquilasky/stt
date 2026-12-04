@@ -54,6 +54,22 @@
 - 用户未确认必测用例前，不得将 feature 标记完成、合并 PR 或开始下一项。
 - 一个 feature 范围过大时，先在开发计划中明确拆分及顺序，不得在实现过程中暗自扩展多个独立功能。
 
+### 2.1 Antigravity 专用约束：多智能体分工、并行协作与模型固定（总指挥 + Neon + Hydrogen）
+
+> **适用范围说明**：本小节为 **Google Antigravity 环境专用约束**（适用于 `/swarm` 多智能体协作面板及 Antigravity 常驻子代理编排；非 Antigravity 环境继续按第 2 节常规流程执行）。注意仅在用户显式调用 `/swarm` 或当前会话已存在活跃 swarm 时使用 `swarm` 工具与面板 `@` 唤醒；常规会话下通过常驻子代理（`invoke_subagent` + `send_message`）执行同等角色隔离、模型遵循与休眠复用。
+
+1. **角色职责与模型固定**：
+   - **总指挥（`coordinator`，当前主会话）**：负责需求拆解、Issue 与开发计划（`docs/DEVELOPMENT_PLAN_*.md`）规划、跨模块接口与数据契约拍板、派发任务简报（Brief）、裁决审查分歧、把控 PR 合入顺序与向用户汇报。**总指挥不直接编写业务/测试代码，也不在主会话内亲自执行耗时 `xcodebuild` 编译、全量测试或 Release 打包校验**（仅做仓库基线初始化、Git 分支/合并复核与必要的轻量只读查阅）。
+   - **独立编码代理（`coder` 或并行分片 `coder-<module>`，固定 Gemini 4 Neon）**：独立负责各自所领 Issue 边界内的 Swift 源码模块（`Sources/LectureCaption/Audio`、`Speech`、`Translation`、`Session`、`Usage`、`Export`、`Features`）、构建与安全脚本（`Scripts/*.sh`）、单元测试（`Tests/`）、PR 描述单及配套文档（`README.md`、`docs/`、`docs/MANUAL_TEST_CHECKLIST.md`）编写与返修。
+   - **独立测试代理（常驻名 `tester`，固定 Gemini 4 Hydrogen）**：独立负责各 PR 分支的本地自动化测试（`git diff --check`、`swift test`、`arm64` macOS Debug/Release `xcodebuild`、本地 Gitleaks `Scripts/check-secrets.sh` 三模式扫描、Release 产物隐私检查 `Scripts/check-release-privacy.sh`）与可操作的手动端到端实测（启动隔离存储目录的编译产物 App、本地 Mock/Fixture 全链路识别与流式翻译回放、悬浮窗多模式与缩放拖拽实测、断网/超时/无效 JSON 原样保留反例校验；不主动调用产生真实费用的云端 API）。
+   - **独立静态审查代理（常驻名 `reviewer`，固定 Gemini 4 Neon）**：使用只读视角独立负责各 PR 分支相对 `main` 的静态代码、Swift 6 并发隔离（`Actor` / `@MainActor`）、原文链路零阻塞与凭据/端点安全审查（严格执行第 1.2 节“避免过度防御性编程”与第 3 节“审查优先级”）。`reviewer` **严禁直接修改任何文件或运行带写副作用的命令**，只输出分级问题清单（阻断 / 非阻断，附精确文件路径与行号）并交回对应 `coder-*` 修复。
+   - 未经用户许可或发生配额耗尽，不混用角色职责、不擅自切换模型家族；因配额或容量耗尽需切换模型时，必须先告知用户并说明原因。
+
+2. **并行开发与常驻代理连续性原则**：
+   - **可并行尽并行**：在 Antigravity 多智能体模式下，凡目录边界正交且跨模块数据契约已提前冻结的独立子模块任务（如互不冲突的 `Audio`、`Speech`、`Usage`、`Session` 独立 Issue，不并发争抢同一核心状态文件），可拆分为独立 Issue 并派发给并行 `coder-<module>`（Neon）在各自独立的隔离工作区（Git Worktree / `workspace: "share"`）中同时推进；存在强前置依赖或共享同一核心文件的任务仍保持串行，且每个 PR 仍须独立通过全部质量门禁与用户必测确认后按计划顺序 Squash Merge。
+   - **单线返修连续性**：同一 PR 的后续测试缺陷修复与审查返修，一律由原负责该 PR 的 `coder-<module>` 连续承接；自动化/手动测试与静态审查分别由常驻 `tester`（Hydrogen）与常驻 `reviewer`（Neon）连续执行。
+   - **常驻休眠与唤醒交接**：各代理完成当轮工作后保持 `waiting` / 空闲休眠状态，在 `/swarm` 面板通过 `@coder-*` / `@tester` / `@reviewer` 唤醒交接（常规子代理模式下通过 `send_message` 复用原会话 ID），**禁止每完成一个小步骤就 `kill` 销毁并重建代理**（仅在该代理负责的任务已合入落地、工作彻底结束后再清理）。
+
 ## 3. 审查优先级
 
 - 功能正确性和用户请求是当前个人 MVP 的首要目标。
