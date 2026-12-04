@@ -15,7 +15,10 @@ struct MainWindowView: View {
                 segments: appState.captionSegments,
                 fontSize: appState.captionFontSize,
                 sessionStartedAt: appState.activeSession?.startedAt,
-                showsTimestamps: appState.isCaptionTimestampVisible
+                showsTimestamps: appState.isCaptionTimestampVisible,
+                onRetryTranslation: { segmentID in
+                    appState.retryTranslation(for: segmentID)
+                }
             )
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
@@ -67,7 +70,7 @@ struct MainWindowView: View {
                 } label: {
                     Label("结束", systemImage: "stop.fill")
                 }
-                .disabled(appState.phase == .idle || appState.phase == .completed)
+                .disabled(appState.phase == .idle || appState.phase == .completed || appState.isStoppingSession)
 
                 Button(action: appState.saveCurrentSession) {
                     Label("保存记录", systemImage: "tray.and.arrow.down")

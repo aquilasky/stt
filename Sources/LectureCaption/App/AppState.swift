@@ -23,6 +23,7 @@ final class AppState {
     }
     @ObservationIgnored private let listeningPreferences: UserDefaults
     var phase: SessionPhase = .idle
+    private(set) var isStoppingSession = false
     var isInputActive = false
     var inputLevelDBFS: Float = -96
     var captureError: String?
@@ -64,8 +65,12 @@ final class AppState {
     @ObservationIgnored private var providerTaskAudioStartedAt: TimeInterval?
     @ObservationIgnored private var sessionTimeline: SessionTimeline?
     @ObservationIgnored private var translationQueue: TranslationQueue?
-    @ObservationIgnored private var translationEventsTask: Task<Void, Never>?
     @ObservationIgnored private var translatedSegmentIDs: Set<UUID> = []
+    @ObservationIgnored private var inFlightTranslationIDs: Set<UUID> = []
+    @ObservationIgnored private var providerFinishWaiters: [UUID: CheckedContinuation<Bool, Never>] = [:]
+    @ObservationIgnored private let translationProviderOverride: (any TranslationProvider)?
+    @ObservationIgnored private let stopASRDrainTimeout: Duration
+    @ObservationIgnored private let stopTranslationDrainTimeout: Duration
     @ObservationIgnored private let sessionHistoryStore: LocalSessionHistoryStore
     @ObservationIgnored private let sessionHistoryWriter: LocalSessionHistoryWriter
     @ObservationIgnored private var sessionHistoryEventsTask: Task<Void, Never>?
@@ -83,8 +88,14 @@ final class AppState {
         #endif
     }
 
-    init(sessionHistoryStore: LocalSessionHistoryStore = .default, apiUsageStore: APIUsageStore = APIUsageStore(),
-         listeningPreferences: UserDefaults = AppState.defaultListeningPreferences) {
+    init(
+        sessionHistoryStore: LocalSessionHistoryStore = .default,
+        apiUsageStore: APIUsageStore = APIUsageStore(),
+        listeningPreferences: UserDefaults = AppState.defaultListeningPreferences,
+        translationProvider: (any TranslationProvider)? = nil,
+        stopASRDrainTimeout: Duration = .milliseconds(2_500),
+        stopTranslationDrainTimeout: Duration = .seconds(4)
+    ) {
         #if DEBUG
         let workspaceDefaults = DebugFixtureHarness.isolatedDefaults ?? .standard
         aliyunWorkspaceID = workspaceDefaults.string(forKey: "aliyun-workspace-id") ?? DebugFixtureHarness.defaultWorkspaceID
@@ -94,6 +105,9 @@ final class AppState {
         aliyunRegion = UserDefaults.standard.string(forKey: "aliyun-region").flatMap(AliyunRealtimeSettings.Region.init(rawValue:)) ?? .singapore
         #endif
         self.listeningPreferences = listeningPreferences
+        self.translationProviderOverride = translationProvider
+        self.stopASRDrainTimeout = stopASRDrainTimeout
+        self.stopTranslationDrainTimeout = stopTranslationDrainTimeout
         usesManualListeningThreshold = listeningPreferences.bool(forKey: "manual-listening-threshold-enabled")
         listeningThresholdDBFS = listeningPreferences.object(forKey: "listening-threshold-dbfs") as? Double ?? -45
         self.apiUsageStore = apiUsageStore
@@ -129,7 +143,9 @@ final class AppState {
     }
 
     var canPause: Bool {
-        phase == .monitoringLocal || phase == .activatingProvider || phase == .recognizing || phase == .autoPaused
+        !isStoppingSession && (
+            phase == .monitoringLocal || phase == .activatingProvider || phase == .recognizing || phase == .autoPaused
+        )
     }
 
     var canDecreaseCaptionFontSize: Bool {
@@ -231,6 +247,10 @@ final class AppState {
         if isContinuationPrepared {
             activeSession?.context = context
             activeSession?.provider = speechProvider
+            for index in captionSegments.indices
+            where captionSegments[index].state == .translating && captionSegments[index].translatedText == nil {
+                captionSegments[index].state = .translationFailed
+            }
             sessionTimeline = SessionTimeline(
                 audioSessionStartedAt: ProcessInfo.processInfo.systemUptime,
                 initialMappedTime: continuedSessionMinimumTimestamp
@@ -245,13 +265,8 @@ final class AppState {
             continuedSourceSessionIDs = []
         }
         await translationQueue?.cancelAll()
-        translationEventsTask?.cancel()
-        let translationQueue = TranslationQueue(
-            provider: DeepSeekTranslationProvider.localCredentialsBacked(),
-            usageStore: apiUsageStore, sessionID: activeSession?.id
-        )
-        self.translationQueue = translationQueue
-        startTranslationEventHandling(queue: translationQueue, generation: generation)
+        inFlightTranslationIDs.removeAll()
+        self.translationQueue = makeTranslationQueue(generation: generation)
         clearPendingProviderAudio()
         isInputActive = false
         inputLevelDBFS = -96
@@ -292,7 +307,7 @@ final class AppState {
     }
 
     func resumeSession() {
-        guard phase == .manuallyPaused else { return }
+        guard phase == .manuallyPaused, !isStoppingSession else { return }
         phase = .monitoringLocal
         if isInputActive {
             startProviderIfNeeded(preRollData: nil, preRollEndedAt: nil)
@@ -300,16 +315,50 @@ final class AppState {
     }
 
     func stopSession() async {
-        guard phase != .idle && phase != .completed else { return }
-        sessionGeneration += 1
+        guard phase != .idle && phase != .completed && !isStoppingSession else { return }
+        isStoppingSession = true
+        defer { isStoppingSession = false }
+
+        discardPendingProviderRestart()
         audioCaptureController.stop()
-        requestProviderFinish()
-        finalizeProviderTranscriptSynchronously()
-        let translationQueue = translationQueue
-        Task { await translationQueue?.cancelAll() }
+        isInputActive = false
+        silenceStartedAt = nil
+
+        if let activeProvider = provider {
+            requestProviderFinish()
+            let asrFinished = await waitForProviderFinish(timeout: stopASRDrainTimeout)
+            if !asrFinished, let remainingProvider = provider, remainingProvider === activeProvider {
+                providerEventsTask?.cancel()
+                await clearProvider(remainingProvider)
+            }
+        }
+
+        _ = finalizeProviderTranscriptSynchronously()
+        await enqueueCommittedSegmentsForTranslation()
+
+        let activeQueue = translationQueue
+        let drained: Bool
+        if let activeQueue {
+            drained = await activeQueue.drain(timeout: stopTranslationDrainTimeout)
+        } else {
+            drained = true
+        }
+
+        sessionGeneration += 1
         self.translationQueue = nil
-        translationEventsTask?.cancel()
-        translationEventsTask = nil
+        inFlightTranslationIDs.removeAll()
+        if let activeQueue, !drained {
+            await activeQueue.cancelAll()
+        }
+
+        for index in captionSegments.indices where captionSegments[index].state == .translating {
+            if captionSegments[index].translatedText == nil {
+                captionSegments[index].state = .translationFailed
+            } else {
+                captionSegments[index].state = .completed
+            }
+        }
+
         activeSession?.endedAt = .now
         if let pendingSave = makeCurrentSessionSave() {
             do {
@@ -323,8 +372,6 @@ final class AppState {
                 captureError = "无法保存本地课堂记录。\n\(error.localizedDescription)"
             }
         }
-        isInputActive = false
-        silenceStartedAt = nil
         phase = .completed
     }
 
@@ -357,6 +404,7 @@ final class AppState {
     }
 
     private func receiveAudioPipelineOutput(_ output: AudioCaptureUpdate) {
+        guard !isStoppingSession else { return }
         inputLevelDBFS = output.levelDBFS
         receiveInputActivity(output.isInputActive)
 
@@ -438,6 +486,7 @@ final class AppState {
                 for try await event in events {
                     await self?.receiveTranscriptEvent(event, from: provider, preRollData: preRollData)
                 }
+                await self?.clearProvider(provider)
             } catch {
                 await self?.handleProviderError(error, from: provider)
             }
@@ -452,7 +501,9 @@ final class AppState {
         guard self.provider === provider else { return }
         switch event {
         case .ready:
-            phase = .recognizing
+            if !isStoppingSession {
+                phase = .recognizing
+            }
             if let preRollData, !preRollData.isEmpty {
                 discardBufferedAudio(through: preRollEndedAt)
                 let preRollStartedAt = (preRollEndedAt ?? 0) - pcm16Duration(preRollData)
@@ -484,22 +535,22 @@ final class AppState {
             discardPendingProviderRestart()
             let promoted = finalizeProviderTranscriptSynchronously()
             await clearProvider(provider)
-            if promoted {
+            if promoted && !isStoppingSession {
                 await persistPromotedTranscriptIfActive()
             }
-            if phase != .completed && phase != .manuallyPaused {
+            if phase != .completed && phase != .manuallyPaused && !isStoppingSession {
                 phase = .monitoringLocal
             }
         case .finished:
             let promoted = finalizeProviderTranscriptSynchronously()
             await clearProvider(provider)
-            if promoted {
+            if promoted && !isStoppingSession {
                 await persistPromotedTranscriptIfActive()
             }
-            if phase != .completed && phase != .manuallyPaused {
+            if phase != .completed && phase != .manuallyPaused && !isStoppingSession {
                 phase = .monitoringLocal
             }
-            if restartProviderAfterFinish {
+            if !isStoppingSession && restartProviderAfterFinish {
                 restartProviderAfterFinish = false
                 let preRollData = restartPreRollData
                 restartPreRollData = nil
@@ -514,10 +565,10 @@ final class AppState {
         discardPendingProviderRestart()
         let promoted = finalizeProviderTranscriptSynchronously()
         await clearProvider(provider)
-        if promoted {
+        if promoted && !isStoppingSession {
             await persistPromotedTranscriptIfActive()
         }
-        if phase != .completed && phase != .manuallyPaused {
+        if phase != .completed && phase != .manuallyPaused && !isStoppingSession {
             phase = .monitoringLocal
         }
     }
@@ -559,6 +610,55 @@ final class AppState {
         preRollEndedAt = nil
         providerTaskAudioStartedAt = nil
         await provider.stop()
+        resumeAllProviderFinishWaiters(finished: true)
+    }
+
+    private func waitForProviderFinish(timeout: Duration) async -> Bool {
+        if provider == nil {
+            return true
+        }
+        guard timeout > .zero else {
+            return false
+        }
+        let waiterID = UUID()
+        let timeoutTask = Task { @MainActor [weak self] in
+            do {
+                try await Task.sleep(for: timeout)
+            } catch {
+                return
+            }
+            self?.finishProviderWaiter(id: waiterID, finished: false)
+        }
+        let finished = await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+                if provider == nil {
+                    continuation.resume(returning: true)
+                } else if Task.isCancelled {
+                    continuation.resume(returning: false)
+                } else {
+                    providerFinishWaiters[waiterID] = continuation
+                }
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                self?.finishProviderWaiter(id: waiterID, finished: false)
+            }
+        }
+        timeoutTask.cancel()
+        return finished
+    }
+
+    private func finishProviderWaiter(id: UUID, finished: Bool) {
+        guard let continuation = providerFinishWaiters.removeValue(forKey: id) else { return }
+        continuation.resume(returning: finished)
+    }
+
+    private func resumeAllProviderFinishWaiters(finished: Bool) {
+        let waiters = providerFinishWaiters
+        providerFinishWaiters.removeAll(keepingCapacity: false)
+        for continuation in waiters.values {
+            continuation.resume(returning: finished)
+        }
     }
 
     private func enqueueProviderAudio(_ audio: [PCM16Frame]) {
@@ -722,13 +822,17 @@ final class AppState {
             record.segments
                 .sorted { $0.sequence < $1.sequence }
         }.enumerated().map { index, segment in
-            CaptionSegment(
+            let normalizedState: CaptionState =
+                segment.state == .translating && segment.translatedText == nil
+                    ? .translationFailed
+                    : segment.state
+            return CaptionSegment(
                 sequence: index,
                 sourceText: segment.sourceText,
                 translatedText: segment.translatedText,
                 startedAt: segment.startedAt,
                 endedAt: segment.endedAt,
-                state: segment.state
+                state: normalizedState
             )
         }
 
@@ -741,7 +845,12 @@ final class AppState {
         activeSession = LectureSession(context: latestRecord.session.context, provider: latestRecord.session.provider)
         captionSegments = normalizedSegments
         transcriptStabilizer = TranscriptStabilizer(segments: normalizedSegments)
-        translatedSegmentIDs = Set(normalizedSegments.map(\.id))
+        translatedSegmentIDs = Set(
+            normalizedSegments
+                .filter { $0.translatedText != nil }
+                .map(\.id)
+        )
+        inFlightTranslationIDs.removeAll()
         continuedSessionMinimumTimestamp = normalizedSegments
             .flatMap { [$0.startedAt, $0.endedAt ?? $0.startedAt] }
             .max() ?? 0
@@ -779,23 +888,84 @@ final class AppState {
     private static let maximumFloatingCaptionBackgroundOpacity = 0.95
     private static let floatingCaptionBackgroundOpacityStep = 0.1
 
-    private func startTranslationEventHandling(queue: TranslationQueue, generation: Int) {
-        translationEventsTask?.cancel()
-        let events = queue.events()
-        translationEventsTask = Task { [weak self] in
-            for await event in events {
-                guard let self,
-                      self.sessionGeneration == generation,
-                      self.translationQueue === queue else {
-                    return
-                }
-                self.applyTranslationEvent(event)
-            }
+    func retryTranslation(for segmentID: UUID) {
+        guard !isStoppingSession else { return }
+        guard !isDeepSeekTranslationDisabled else { return }
+        guard let index = captionSegments.firstIndex(where: { $0.id == segmentID }) else { return }
+        let segment = captionSegments[index]
+        guard segment.translatedText == nil else { return }
+        let isRetryable = segment.state == .translationFailed
+            || (segment.state == .translating && !inFlightTranslationIDs.contains(segmentID))
+        guard isRetryable, !inFlightTranslationIDs.contains(segmentID) else { return }
+
+        let queue = ensureTranslationQueue()
+        let generation = sessionGeneration
+        captionSegments[index].state = .translating
+        translatedSegmentIDs.insert(segmentID)
+        inFlightTranslationIDs.insert(segmentID)
+        let request = makeTranslationRequest(for: segment)
+        Task { [weak self] in
+            guard let self, self.sessionGeneration == generation, self.translationQueue === queue else { return }
+            await queue.enqueue(request)
         }
+    }
+
+    private func ensureTranslationQueue() -> TranslationQueue {
+        if let translationQueue {
+            return translationQueue
+        }
+        let queue = makeTranslationQueue(generation: sessionGeneration)
+        self.translationQueue = queue
+        return queue
+    }
+
+    private func makeTranslationQueue(generation: Int) -> TranslationQueue {
+        let provider = translationProviderOverride ?? DeepSeekTranslationProvider.localCredentialsBacked()
+        return TranslationQueue(
+            provider: provider,
+            usageStore: apiUsageStore,
+            sessionID: activeSession?.id,
+            contextResolver: { [weak self] segmentID in
+                await self?.recentTranslationContext(for: segmentID) ?? []
+            },
+            onEvent: { [weak self] event in
+                await self?.receiveTranslationEvent(event, generation: generation)
+            }
+        )
+    }
+
+    private func makeTranslationRequest(for segment: CaptionSegment) -> TranslationRequest {
+        TranslationRequest(
+            segmentID: segment.id,
+            sourceText: segment.sourceText,
+            recentContext: [],
+            courseName: courseName,
+            topic: topic,
+            glossary: glossary,
+            sourceLanguage: sourceLanguage,
+            targetLanguage: targetLanguage
+        )
+    }
+
+    private func recentTranslationContext(for segmentID: UUID) -> [TranslationContextSegment] {
+        guard let target = captionSegments.first(where: { $0.id == segmentID }) else {
+            return []
+        }
+        return captionSegments
+            .filter { $0.state != .provisional && $0.sequence < target.sequence }
+            .sorted { $0.sequence < $1.sequence }
+            .suffix(6)
+            .map { TranslationContextSegment(sourceText: $0.sourceText, translatedText: $0.translatedText) }
+    }
+
+    private func receiveTranslationEvent(_ event: TranslationQueueEvent, generation: Int) {
+        guard sessionGeneration == generation, translationQueue != nil else { return }
+        applyTranslationEvent(event)
     }
 
     private func enqueueCommittedSegmentsForTranslation() async {
         guard !isDeepSeekTranslationDisabled else { return }
+        guard let translationQueue else { return }
         let confirmedSegments = captionSegments.filter { $0.state != .provisional }
         let segmentsToTranslate = confirmedSegments
             .filter { $0.state == .committed && !translatedSegmentIDs.contains($0.id) }
@@ -806,22 +976,10 @@ final class AppState {
             translatedSegmentIDs.insert(segment.id)
             guard let index = captionSegments.firstIndex(where: { $0.id == segment.id }) else { continue }
             captionSegments[index].state = .translating
-            let recentContext = confirmedSegments
-                .filter { $0.sequence < segment.sequence }
-                .suffix(6)
-                .map { TranslationContextSegment(sourceText: $0.sourceText, translatedText: $0.translatedText) }
-            requests.append(TranslationRequest(
-                segmentID: segment.id,
-                sourceText: segment.sourceText,
-                recentContext: recentContext,
-                courseName: courseName,
-                topic: topic,
-                glossary: glossary,
-                sourceLanguage: sourceLanguage,
-                targetLanguage: targetLanguage
-            ))
+            inFlightTranslationIDs.insert(segment.id)
+            requests.append(makeTranslationRequest(for: segment))
         }
-        if !requests.isEmpty, let translationQueue {
+        if !requests.isEmpty {
             await translationQueue.enqueue(requests)
         }
     }
@@ -842,6 +1000,9 @@ final class AppState {
     }
 
     private var isDeepSeekTranslationDisabled: Bool {
+        if translationProviderOverride != nil {
+            return false
+        }
         #if DEBUG
         if let fixtureEnabled = DebugFixtureHarness.isFixtureTranslationEnabled {
             return !fixtureEnabled
@@ -855,11 +1016,13 @@ final class AppState {
     private func applyTranslationEvent(_ event: TranslationQueueEvent) {
         switch event {
         case let .translated(segmentID, text):
+            inFlightTranslationIDs.remove(segmentID)
             guard let index = captionSegments.firstIndex(where: { $0.id == segmentID }) else { return }
             captionSegments[index].translatedText = text
             captionSegments[index].state = .completed
             saveCurrentSession()
         case let .failed(segmentID):
+            inFlightTranslationIDs.remove(segmentID)
             guard let index = captionSegments.firstIndex(where: { $0.id == segmentID }) else { return }
             captionSegments[index].state = .translationFailed
             saveCurrentSession()

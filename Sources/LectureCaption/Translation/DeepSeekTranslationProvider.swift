@@ -28,15 +28,18 @@ struct DeepSeekTranslationSettings: Sendable, Equatable {
     let endpoint: URL
     let model: String
     let timeout: TimeInterval
+    let transientRetryDelay: Duration
 
     init(
         endpoint: URL = URL(string: "https://api.deepseek.com/chat/completions")!,
         model: String = "deepseek-v4-flash",
-        timeout: TimeInterval = 8
+        timeout: TimeInterval = 20,
+        transientRetryDelay: Duration = .milliseconds(300)
     ) {
         self.endpoint = endpoint
         self.model = model
         self.timeout = timeout
+        self.transientRetryDelay = transientRetryDelay
     }
 }
 
@@ -61,7 +64,7 @@ struct DeepSeekTranslationProvider: TranslationProvider {
         }
 
         do {
-            return try await translate(request, apiKey: apiKey, includeContext: true)
+            return try await translateWithTransientRetry(request, apiKey: apiKey, includeContext: true)
         } catch let error as DeepSeekTranslationError {
             // Course metadata is optional enrichment. A malformed or oversized value
             // must not prevent the confirmed transcript from receiving a translation.
@@ -71,6 +74,36 @@ struct DeepSeekTranslationProvider: TranslationProvider {
             }
             return try await translate(request, apiKey: apiKey, includeContext: false)
         }
+    }
+
+    private func translateWithTransientRetry(
+        _ request: TranslationRequest,
+        apiKey: String,
+        includeContext: Bool
+    ) async throws -> TranslationResult {
+        do {
+            return try await translate(request, apiKey: apiKey, includeContext: includeContext)
+        } catch {
+            guard !Task.isCancelled, Self.isTransientRetryable(error) else {
+                throw error
+            }
+            if settings.transientRetryDelay > .zero {
+                try await Task.sleep(for: settings.transientRetryDelay)
+            }
+            try Task.checkCancellation()
+            return try await translate(request, apiKey: apiKey, includeContext: includeContext)
+        }
+    }
+
+    private static func isTransientRetryable(_ error: Error) -> Bool {
+        if error is CancellationError { return false }
+        if let urlError = error as? URLError {
+            return urlError.code == .timedOut || urlError.code == .networkConnectionLost
+        }
+        if case let .requestFailed(statusCode) = error as? DeepSeekTranslationError {
+            return statusCode == 429 || (500...599).contains(statusCode)
+        }
+        return false
     }
 
     private func translate(

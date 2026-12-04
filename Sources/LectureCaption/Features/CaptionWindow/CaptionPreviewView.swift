@@ -7,6 +7,7 @@ struct CaptionPreviewView: View {
     let sessionStartedAt: Date?
     let showsTimestamps: Bool
     var followsLiveCaptions = true
+    var onRetryTranslation: ((UUID) -> Void)? = nil
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var followState = CaptionFollowState()
 
@@ -41,7 +42,8 @@ struct CaptionPreviewView: View {
                                                 at: index,
                                                 focusedIndex: focusedIndex,
                                                 isProvisional: segment.state == .provisional
-                                            )
+                                            ),
+                                            onRetryTranslation: effectiveRetryTranslation
                                         )
                                         .id(segment.id)
                                     }
@@ -128,6 +130,10 @@ struct CaptionPreviewView: View {
 
     private var scrollTargetSegmentID: UUID? {
         CaptionFocusAnchor(segments: segments, fontSize: fontSize, viewportSize: .zero).scrollTargetSegmentID
+    }
+
+    var effectiveRetryTranslation: ((UUID) -> Void)? {
+        followsLiveCaptions ? onRetryTranslation : nil
     }
 
     private func focusAnchor(for viewportSize: CGSize) -> CaptionFocusAnchor {
@@ -225,12 +231,13 @@ final class CaptionLiveScrollView: NSView {
     }
 }
 
-private struct CaptionPreviewSegmentView: View {
+struct CaptionPreviewSegmentView: View {
     let segment: CaptionSegment
     let fontSize: CGFloat
     let sessionStartedAt: Date?
     let showsTimestamps: Bool
     let focusLevel: CaptionFocusLevel
+    let onRetryTranslation: ((UUID) -> Void)?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var focusAnimation: Animation? {
@@ -239,6 +246,14 @@ private struct CaptionPreviewSegmentView: View {
 
     private var contentAnimation: Animation? {
         reduceMotion ? nil : .easeInOut(duration: 0.16)
+    }
+
+    var showsTranslationFailure: Bool {
+        segment.translatedText == nil && segment.state == .translationFailed
+    }
+
+    var showsRetryButton: Bool {
+        showsTranslationFailure && onRetryTranslation != nil
     }
 
     var body: some View {
@@ -264,6 +279,21 @@ private struct CaptionPreviewSegmentView: View {
                     .font(.system(size: max(13, fontSize - 1), weight: .medium))
                     .foregroundStyle(.secondary)
                     .contentTransition(.opacity)
+            } else if showsTranslationFailure {
+                HStack(spacing: 8) {
+                    Label("翻译失败", systemImage: "exclamationmark.triangle")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    if let onRetryTranslation {
+                        Button("重试") {
+                            onRetryTranslation(segment.id)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                        .accessibilityLabel("重试翻译")
+                        .accessibilityIdentifier("caption.retryTranslation.\(segment.id.uuidString)")
+                    }
+                }
             }
         }
         .multilineTextAlignment(.center)
@@ -275,6 +305,7 @@ private struct CaptionPreviewSegmentView: View {
         .scaleEffect(focusLevel == .focused ? 1 : 1)
         .animation(focusAnimation, value: focusLevel)
         .animation(contentAnimation, value: segment.translatedText)
+        .animation(contentAnimation, value: segment.state)
     }
 }
 

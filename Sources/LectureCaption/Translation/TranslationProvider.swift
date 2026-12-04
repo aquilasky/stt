@@ -9,6 +9,19 @@ struct TranslationRequest: Sendable {
     let glossary: [GlossaryEntry]
     let sourceLanguage: RecognitionLanguage
     let targetLanguage: TargetLanguage
+
+    func replacingRecentContext(_ recentContext: [TranslationContextSegment]) -> TranslationRequest {
+        TranslationRequest(
+            segmentID: segmentID,
+            sourceText: sourceText,
+            recentContext: recentContext,
+            courseName: courseName,
+            topic: topic,
+            glossary: glossary,
+            sourceLanguage: sourceLanguage,
+            targetLanguage: targetLanguage
+        )
+    }
 }
 
 struct TranslationContextSegment: Sendable {
