@@ -52,6 +52,14 @@ struct LocalCredentialsStore: Sendable {
         try save(credentials)
     }
 
+    func clearDeepSeekAPIKey() throws {
+        guard FileManager.default.fileExists(atPath: fileURL.path) else { return }
+        var credentials = try loadCredentials()
+        guard credentials.deepSeekAPIKey != nil else { return }
+        credentials.deepSeekAPIKey = nil
+        try save(credentials)
+    }
+
     private func loadCredentials() throws -> Credentials {
         guard FileManager.default.fileExists(atPath: fileURL.path) else { return Credentials() }
         let data = try Data(contentsOf: fileURL)

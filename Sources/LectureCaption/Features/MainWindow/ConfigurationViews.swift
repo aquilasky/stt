@@ -85,11 +85,25 @@ struct APIConfigurationView: View {
                             Text(region.displayName).tag(region)
                         }
                     }
+                    LabeledContent("API Key 状态") {
+                        Text(appState.hasSavedDashScopeAPIKey ? "已保存" : "未配置")
+                            .foregroundStyle(appState.hasSavedDashScopeAPIKey ? Color.secondary : Color.orange)
+                    }
                     SecureField("API Key（仅在填写或替换时输入）", text: $appState.aliyunAPIKey)
                 }
 
                 Section("DeepSeek 翻译") {
+                    LabeledContent("API Key 状态") {
+                        Text(appState.hasSavedDeepSeekAPIKey ? "已保存" : "未配置")
+                            .foregroundStyle(.secondary)
+                    }
                     SecureField("API Key（留空则仅显示原文）", text: $appState.deepSeekAPIKey)
+                    if appState.canClearDeepSeekAPIKey {
+                        Button("清除已保存 Key（仅显示原文）", role: .destructive) {
+                            appState.clearSavedDeepSeekAPIKey()
+                        }
+                        .accessibilityIdentifier("clear-deepseek-api-key")
+                    }
                 }
                 APIUsageView(appState: appState)
             }
