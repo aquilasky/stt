@@ -609,6 +609,142 @@ struct SpeechSessionResilienceTests {
             #expect(appState.inputLevelDBFS == -96)
         }
     }
+
+    @Test @MainActor func appStateFatalAuthErrorLatchesAndDoesNotRedialDuringContinuousSpeech() async throws {
+        let sandbox = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+            .appendingPathComponent("lc-e2e-fatal-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: sandbox, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: sandbox) }
+
+        let storageDir = sandbox.appendingPathComponent("Storage", isDirectory: true)
+        let defaultsSuite = "com.lecturecaption.e2e.fatal.\(UUID().uuidString)"
+        defer { UserDefaults(suiteName: defaultsSuite)?.removePersistentDomain(forName: defaultsSuite) }
+
+        let audioURL = sandbox.appendingPathComponent("continuous-speech.wav")
+        try writeSpeechToneWAV(to: audioURL, durationSeconds: 2.0)
+
+        let env = [
+            DebugFixtureHarness.storageDirKey: storageDir.path,
+            DebugFixtureHarness.defaultsSuiteKey: defaultsSuite,
+            DebugFixtureHarness.audioFileKey: audioURL.path,
+            DebugFixtureHarness.audioSpeedKey: "2.0"
+        ]
+
+        let dialCount = AtomicCounter()
+        try await DebugFixtureHarness.withEnvironment(env) {
+            let appState = AppState(
+                sessionHistoryStore: .default,
+                apiUsageStore: APIUsageStore(),
+                listeningPreferences: DebugFixtureHarness.defaultUserDefaults,
+                credentialsStore: .default,
+                speechSessionPolicy: SpeechSessionPolicy(backoffDelays: [.milliseconds(10)]),
+                speechProviderFactory: { settings, usageStore, sessionID in
+                    _ = dialCount.incrementAndGet()
+                    let transport = ControllableWebSocketTransport(
+                        connectError: AliyunRealtimeProviderError.authenticationFailed(statusCode: 401)
+                    )
+                    return AliyunRealtimeSTTProvider(
+                        settings: settings,
+                        apiKeyLoader: { "test-key" },
+                        transport: transport,
+                        usageStore: usageStore,
+                        sessionID: sessionID
+                    )
+                },
+                networkMonitorFactory: { MockNetworkPathMonitor() }
+            )
+            appState.aliyunWorkspaceID = "fatal-auth-ws"
+            await appState.startSession()
+
+            try await waitUntil(timeout: .seconds(3)) { @MainActor in
+                appState.captureError != nil && appState.phase == .manuallyPaused
+            }
+
+            // Continue receiving active speech frames for 250ms; AppState must NOT re-dial Aliyun.
+            try await Task.sleep(for: .milliseconds(250))
+            #expect(dialCount.value == 1)
+            #expect(appState.phase == .manuallyPaused)
+            #expect(appState.speechSessionState == .idle)
+            #expect(appState.captureError?.contains("401") == true)
+
+            // Explicit user resume clears the fatal latch and allows reconnecting.
+            appState.resumeSession()
+            #expect(appState.phase == .monitoringLocal || appState.phase == .activatingProvider)
+            #expect(appState.captureError == nil)
+            try await waitUntil(timeout: .seconds(2)) {
+                dialCount.value == 2
+            }
+
+            await appState.stopSession()
+            #expect(appState.phase == .completed)
+        }
+    }
+
+    @Test func coordinatorFinishDuringReconnectBeginConnectionPreventsZombieWebSocket() async throws {
+        let attempt1Transport = ControllableWebSocketTransport()
+        let attempt2Transport = ControllableWebSocketTransport()
+        let counter = AtomicCounter()
+        let beginTaskCount = AtomicCounter()
+        let monitor = MockNetworkPathMonitor()
+
+        let settings = AliyunRealtimeSettings(workspaceID: "workspace", region: .singapore)
+        let config = SpeechConfiguration(
+            provider: .aliyunRealtime,
+            sourceLanguage: .english,
+            sampleRate: 16_000,
+            glossary: []
+        )
+
+        final class CoordinatorBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value: SpeechSessionCoordinator?
+            func set(_ c: SpeechSessionCoordinator) { lock.withLock { value = c } }
+            func get() -> SpeechSessionCoordinator? { lock.withLock { value } }
+        }
+        let box = CoordinatorBox()
+
+        let coordinator = SpeechSessionCoordinator(
+            timeline: SessionTimeline(audioSessionStartedAt: 0),
+            policy: SpeechSessionPolicy(backoffDelays: [.milliseconds(20)]),
+            networkMonitor: monitor,
+            providerFactory: { settings, usageStore, sessionID in
+                let attempt = counter.incrementAndGet()
+                let transport = attempt == 1 ? attempt1Transport : attempt2Transport
+                return AliyunRealtimeSTTProvider(
+                    settings: settings,
+                    apiKeyLoader: { "test-key" },
+                    transport: transport,
+                    usageStore: usageStore,
+                    sessionID: sessionID
+                )
+            },
+            onEvent: { event in
+                if case .beginProviderTask = event {
+                    let count = beginTaskCount.incrementAndGet()
+                    if count == 2, let coord = box.get() {
+                        // Re-enter requestFinish while beginConnection is suspended at onEvent(.beginProviderTask)!
+                        await coord.requestFinish(tailFrame: nil)
+                    }
+                }
+            }
+        )
+        box.set(coordinator)
+        await coordinator.startCommandProcessing()
+        await coordinator.activate(settings: settings, configuration: config, preRollData: nil, preRollEndedAt: nil)
+        try await waitUntil(timeout: .seconds(2)) { await coordinator.state == .streaming }
+
+        // Trigger disconnect -> reconnect -> beginProviderTask #2 triggers requestFinish mid-suspension.
+        await attempt1Transport.failConnection(with: URLError(.networkConnectionLost))
+        try await waitUntil(timeout: .seconds(2)) {
+            let st = await coordinator.state
+            return beginTaskCount.value == 2 && st == .idle
+        }
+        try await Task.sleep(for: .milliseconds(60))
+        #expect(await coordinator.state == .idle)
+        #expect(await attempt2Transport.lastTaskID == nil)
+        #expect(await attempt2Transport.wasClosed)
+        await coordinator.stopImmediately()
+    }
 }
 
 private final class AtomicCounter: @unchecked Sendable {

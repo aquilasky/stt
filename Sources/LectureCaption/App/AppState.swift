@@ -74,6 +74,7 @@ final class AppState {
     @ObservationIgnored private var silenceStartedAt: TimeInterval?
     @ObservationIgnored private var sessionGeneration = 0
     @ObservationIgnored private var speechCoordinator: SpeechSessionCoordinator?
+    @ObservationIgnored private var hasFatalSpeechError = false
     @ObservationIgnored private var transcriptStabilizer = TranscriptStabilizer()
     @ObservationIgnored private var liveTranslationCoordinator: LiveTranslationCoordinator?
     @ObservationIgnored private var translatedSegmentIDs: Set<UUID> = []
@@ -355,6 +356,7 @@ final class AppState {
         await coordinator.startCommandProcessing()
         self.speechCoordinator = coordinator
         speechSessionState = .idle
+        hasFatalSpeechError = false
 
         isInputActive = false
         inputLevelDBFS = -96
@@ -400,6 +402,8 @@ final class AppState {
 
     func resumeSession() {
         guard phase == .manuallyPaused, !isStoppingSession else { return }
+        hasFatalSpeechError = false
+        captureError = nil
         phase = .monitoringLocal
         if isInputActive {
             startProviderIfNeeded(preRollData: nil, preRollEndedAt: nil)
@@ -565,7 +569,7 @@ final class AppState {
     }
 
     private func startProviderIfNeeded(preRollData: Data?, preRollEndedAt: TimeInterval?) {
-        guard let speechCoordinator else { return }
+        guard let speechCoordinator, !hasFatalSpeechError else { return }
         switch speechSessionState {
         case .connecting, .streaming, .reconnecting:
             return
@@ -646,9 +650,12 @@ final class AppState {
             }
 
         case let .fatalError(message):
+            hasFatalSpeechError = true
             captureError = message
-            if phase != .completed && phase != .manuallyPaused && !isStoppingSession {
-                phase = .monitoringLocal
+            isInputActive = false
+            silenceStartedAt = nil
+            if phase != .completed && !isStoppingSession {
+                phase = .manuallyPaused
             }
         }
     }

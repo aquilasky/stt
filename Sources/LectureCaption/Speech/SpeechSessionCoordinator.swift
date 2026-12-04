@@ -169,9 +169,11 @@ actor SpeechSessionCoordinator {
     private var reconnectTask: Task<Void, Never>?
     private var stabilityResetTask: Task<Void, Never>?
     private var backoffTimerTask: Task<Void, Never>?
+    private var backoffWaiterID: UUID?
     private var backoffContinuation: CheckedContinuation<Bool, Never>?
     private var drainWaiters: [UUID: CheckedContinuation<Bool, Never>] = [:]
     private var pendingFinishCommands = 0
+    private var connectionGeneration = 0
 
     private var shouldMaintainConnection = false
     private var isProviderReady = false
@@ -186,6 +188,7 @@ actor SpeechSessionCoordinator {
 
     private var pendingInitialPreRollData: Data?
     private var pendingInitialPreRollEndedAt: TimeInterval?
+    private var pendingInitialPreRollStartSample: Int64?
     private var outboundQueue: [QueuedAudioFrame] = []
     private var pendingRestartAfterDrain: PendingActivation?
     private var activeProvisionals: [String: String] = [:]
@@ -397,7 +400,11 @@ actor SpeechSessionCoordinator {
             }
             return
         case .reconnecting:
+            connectionGeneration += 1
             cancelReconnectTasks()
+            if let provider = currentProvider {
+                await teardownProvider(provider)
+            }
             await transition(to: .idle)
             await onEvent(.taskFinishedCleanly)
             resumeAllDrainWaiters(finished: true)
@@ -445,6 +452,7 @@ actor SpeechSessionCoordinator {
     }
 
     func stopImmediately() async {
+        connectionGeneration += 1
         shouldMaintainConnection = false
         pendingRestartAfterDrain = nil
         pendingFinishCommands = 0
@@ -476,6 +484,9 @@ actor SpeechSessionCoordinator {
         preRollEndedAt: TimeInterval?,
         isReconnect: Bool
     ) async {
+        connectionGeneration += 1
+        let generation = connectionGeneration
+
         stabilityResetTask?.cancel()
         stabilityResetTask = nil
         sendLoopTask?.cancel()
@@ -488,6 +499,10 @@ actor SpeechSessionCoordinator {
             await existing.stop()
         }
 
+        guard !Task.isCancelled, shouldMaintainConnection, connectionGeneration == generation else {
+            return
+        }
+
         let provider = providerFactory(settings, usageStore, sessionID)
         currentProvider = provider
         isProviderReady = false
@@ -497,12 +512,31 @@ actor SpeechSessionCoordinator {
         activeProvisionals.removeAll()
         pendingInitialPreRollData = isReconnect ? nil : preRollData
         pendingInitialPreRollEndedAt = isReconnect ? nil : preRollEndedAt
+        if !isReconnect, let preRollData, !preRollData.isEmpty, ringBuffer.latestSeenSample == 0 {
+            pendingInitialPreRollStartSample = ringBuffer.append(pcm16Data: preRollData, endedAt: preRollEndedAt)
+        } else {
+            pendingInitialPreRollStartSample = nil
+        }
 
         if !isReconnect {
             outboundQueue.removeAll(keepingCapacity: false)
             await transition(to: .connecting)
+            guard !Task.isCancelled,
+                  shouldMaintainConnection,
+                  connectionGeneration == generation,
+                  currentProvider === provider else {
+                await teardownProvider(provider)
+                return
+            }
         }
         await onEvent(.beginProviderTask)
+        guard !Task.isCancelled,
+              shouldMaintainConnection,
+              connectionGeneration == generation,
+              currentProvider === provider else {
+            await teardownProvider(provider)
+            return
+        }
 
         let events = provider.events()
         providerEventsTask = Task { [weak self] in
@@ -628,6 +662,7 @@ actor SpeechSessionCoordinator {
         defer {
             pendingInitialPreRollData = nil
             pendingInitialPreRollEndedAt = nil
+            pendingInitialPreRollStartSample = nil
         }
         guard let preRollData = pendingInitialPreRollData, !preRollData.isEmpty else {
             taskAudioBaseSample = outboundQueue.first?.startSample ?? ringBuffer.latestSeenSample
@@ -638,9 +673,10 @@ actor SpeechSessionCoordinator {
         let preRollDuration = Double(preRollData.count) / (Double(policy.sampleRate) * 2.0)
         let preRollStartedAt = (pendingInitialPreRollEndedAt ?? 0) - preRollDuration
 
-        // Mirror preRoll into ringBuffer if ringBuffer hasn't captured prior samples yet.
         let preRollStartSample: Int64
-        if ringBuffer.latestSeenSample == 0 {
+        if let mirroredStart = pendingInitialPreRollStartSample {
+            preRollStartSample = mirroredStart
+        } else if ringBuffer.latestSeenSample == 0 {
             preRollStartSample = ringBuffer.append(pcm16Data: preRollData, endedAt: pendingInitialPreRollEndedAt)
         } else {
             preRollStartSample = max(0, (outboundQueue.first?.startSample ?? ringBuffer.latestSeenSample) - Int64(preRollData.count / 2))
@@ -889,13 +925,17 @@ actor SpeechSessionCoordinator {
         activeProvisionals.removeAll()
 
         await teardownProvider(provider)
+        let disconnectGeneration = connectionGeneration
         await onEvent(.finalizeProvisionals(persistIfActive: true))
 
         guard shouldMaintainConnection,
+              connectionGeneration == disconnectGeneration,
               let settings = activeSettings,
               let configuration = activeConfiguration else {
-            await transition(to: .idle)
-            resumeAllDrainWaiters(finished: true)
+            if !shouldMaintainConnection {
+                await transition(to: .idle)
+                resumeAllDrainWaiters(finished: true)
+            }
             return
         }
 
@@ -904,20 +944,32 @@ actor SpeechSessionCoordinator {
         reconnectAttempt += 1
         await transition(to: .reconnecting(attempt: reconnectAttempt))
 
-        reconnectTask?.cancel()
+        guard shouldMaintainConnection,
+              connectionGeneration == disconnectGeneration else {
+            return
+        }
+
+        cancelReconnectTasks()
         reconnectTask = Task { [weak self] in
             guard let self else { return }
             let shouldProceed = await self.waitForBackoff(delay)
             guard shouldProceed, !Task.isCancelled else { return }
-            await self.resumeAfterBackoff(settings: settings, configuration: configuration)
+            await self.resumeAfterBackoff(
+                settings: settings,
+                configuration: configuration,
+                expectedGeneration: disconnectGeneration
+            )
         }
     }
 
     private func resumeAfterBackoff(
         settings: AliyunRealtimeSettings,
-        configuration: SpeechConfiguration
+        configuration: SpeechConfiguration,
+        expectedGeneration: Int
     ) async {
-        guard shouldMaintainConnection, case .reconnecting = state else { return }
+        guard shouldMaintainConnection,
+              connectionGeneration == expectedGeneration,
+              case .reconnecting = state else { return }
         await beginConnection(
             settings: settings,
             configuration: configuration,
@@ -929,12 +981,15 @@ actor SpeechSessionCoordinator {
 
     private func waitForBackoff(_ delay: Duration) async -> Bool {
         guard delay > .zero else { return !Task.isCancelled }
+        let waiterID = UUID()
         return await withTaskCancellationHandler {
             await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
                 guard !Task.isCancelled else {
                     continuation.resume(returning: false)
                     return
                 }
+                resumeBackoff(id: nil, shouldProceed: false)
+                backoffWaiterID = waiterID
                 backoffContinuation = continuation
                 backoffTimerTask?.cancel()
                 backoffTimerTask = Task { [weak self] in
@@ -943,19 +998,23 @@ actor SpeechSessionCoordinator {
                     } catch {
                         return
                     }
-                    await self?.resumeBackoff(shouldProceed: true)
+                    await self?.resumeBackoff(id: waiterID, shouldProceed: true)
                 }
             }
         } onCancel: {
             Task { [weak self] in
-                await self?.resumeBackoff(shouldProceed: false)
+                await self?.resumeBackoff(id: waiterID, shouldProceed: false)
             }
         }
     }
 
-    private func resumeBackoff(shouldProceed: Bool) {
+    private func resumeBackoff(id: UUID?, shouldProceed: Bool) {
+        if let id, backoffWaiterID != id {
+            return
+        }
         backoffTimerTask?.cancel()
         backoffTimerTask = nil
+        backoffWaiterID = nil
         guard let continuation = backoffContinuation else { return }
         backoffContinuation = nil
         continuation.resume(returning: shouldProceed)
@@ -1013,20 +1072,21 @@ actor SpeechSessionCoordinator {
             shouldWakeNow = (oldSignature != newSignature)
         }
         if shouldWakeNow {
-            resumeBackoff(shouldProceed: true)
+            resumeBackoff(id: nil, shouldProceed: true)
         }
     }
 
     private func teardownProvider(_ provider: AliyunRealtimeSTTProvider) async {
+        if currentProvider === provider {
+            connectionGeneration += 1
+            currentProvider = nil
+        }
         stabilityResetTask?.cancel()
         stabilityResetTask = nil
         sendLoopTask?.cancel()
         sendLoopTask = nil
         providerEventsTask?.cancel()
         providerEventsTask = nil
-        if currentProvider === provider {
-            currentProvider = nil
-        }
         resetTransientConnectionState()
         await provider.stop()
     }
@@ -1038,13 +1098,14 @@ actor SpeechSessionCoordinator {
         outboundQueue.removeAll(keepingCapacity: false)
         pendingInitialPreRollData = nil
         pendingInitialPreRollEndedAt = nil
+        pendingInitialPreRollStartSample = nil
         activeProvisionals.removeAll()
     }
 
     private func cancelReconnectTasks() {
         reconnectTask?.cancel()
         reconnectTask = nil
-        resumeBackoff(shouldProceed: false)
+        resumeBackoff(id: nil, shouldProceed: false)
     }
 
     private func transition(to newState: SpeechSessionState) async {
