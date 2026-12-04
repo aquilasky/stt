@@ -1,8 +1,8 @@
 # LectureCaption 缺陷修复与架构演进开发计划（1.1.9 ～ 1.3.2）
 
-> 文档状态：Planned
+> 文档状态：Completed（全部计划项已合并：`#87`、`#95`、`#100`、`#97`、`#99`、`#101`、`#98`、`#102`、`#103`、`#106`、`#104`、`#105`）
 > 制定日期：2026-12-05
-> 当前基线：`1.1.8` + Qwen Audio 3.1 升级（PR #85）+ 手动监听阈值（Issue #86 / PR #87 待验收）
+> 完成基线：`1.3.2`（`#96` 自动化 E2E 基建 + `1.1.9` ～ `1.1.13` 缺陷清零 + `1.2.0` 实时流式翻译 + `1.3.0` ～ `1.3.2` 架构演进全部落地）
 > 覆盖范围：`1.1.9` ～ `1.1.13`（缺陷清零）→ `1.2.0`（低延迟流式翻译）→ `1.3.0` ～ `1.3.2`（高可用与存储演进）
 > 目标平台：macOS 14+ / Apple Silicon（`arm64`）
 
@@ -28,19 +28,19 @@
 
 ## 2. 全局排期与 GitHub Issue 映射总表
 
-| 顺序 | 目标版本 | 阶段 | GitHub Issue | 建议分支名 | 核心交付结果 |
+| 顺序 | 目标版本 | 阶段 | GitHub Issue / 已合并 PR | 建议分支名 | 核心交付结果 |
 |---:|---|---|---|---|---|
-| 0 | `1.1.8+` | 当前收尾 | [#86](https://github.com/aquilasky/stt/issues/86)（PR [#87](https://github.com/aquilasky/stt/pull/87)） | `feature/86-listening-threshold` | 完成 MAN-114 真实麦克风验收并合并手动监听阈值 |
-| 0.5 | `1.1.8+` | Priority-0 自动化 E2E 基建 | [#96](https://github.com/aquilasky/stt/issues/96) | `test/96-debug-e2e-audio-harness` | `#if DEBUG` 静音 `AVAudioFile` 注入、脚本化 Mock 云端传输、隔离存储/偏好与全链路自动化 E2E 测试（优先于 #88 落地） |
-| 1 | `1.1.9` | 阶段一：缺陷清零 | [#88](https://github.com/aquilasky/stt/issues/88) | `fix/88-audio-delivery-coalescing` | 主线程繁忙时音频块保序合并零丢帧，排空尾帧并消除实时回调堆分配 |
-| 2 | `1.1.10` | 阶段一：缺陷清零 | [#89](https://github.com/aquilasky/stt/issues/89) | `fix/89-qwen31-stash-and-stabilizer` | 修复重复术语崩溃，补全 Qwen Audio 3.1 `stash`/`heartbeat`，清理 `.provisional` 僵尸段 |
-| 3 | `1.1.11` | 阶段一：缺陷清零 | [#83](https://github.com/aquilasky/stt/issues/83) | `fix/83-translation-timeout-and-drain` | 修复长句 8s 超时缺译、支持执行期动态上下文、失败态单句重试及停机优雅排空 |
-| 4 | `1.1.12` | 阶段一：缺陷清零 | [#90](https://github.com/aquilasky/stt/issues/90) | `fix/90-usage-calendar-and-config` | 解除 2026 计费年份硬编码限制，连接配置即时持久化，支持应用内清除 DeepSeek Key |
-| 5 | `1.1.13` | 阶段一：缺陷清零 | [#53](https://github.com/aquilasky/stt/issues/53) | `fix/53-vad-minimum-statistics` | 语音频带能量比 + 滑动最小统计量防底噪自锁，根治平稳低音量误待机 |
-| 6 | `1.2.0` | 阶段二：实时流式翻译 | [#91](https://github.com/aquilasky/stt/issues/91) | `feature/91-live-streaming-translation` | partial 防抖流式翻译、单调 `revision` 淘汰、草稿提升与零跳动字幕渲染 |
-| 7 | `1.3.0` | 阶段三：架构演进 | [#92](https://github.com/aquilasky/stt/issues/92) | `feature/92-ringbuffer-reconnect-replay` | 后台音频协调器下沉、弱网死链探测与动态攒批、采样环形缓冲重连补发及去重 |
-| 8 | `1.3.1` | 阶段三：架构演进 | [#93](https://github.com/aquilasky/stt/issues/93) | `feature/93-adaptive-smart-segmenter` | 课堂超长从句软/硬上限自然边界切分与 1.5s 微短引子合并 |
-| 9 | `1.3.2` | 阶段三：架构演进 | [#94](https://github.com/aquilasky/stt/issues/94) | `feature/94-sqlite-fts-and-proofreading` | 原生 SQLite WAL 增量落盘、FTS5 跨课堂全文检索、单句校对编辑与 Markdown 导出 |
+| 0 | `1.1.8+` | 前置收尾 | [#86](https://github.com/aquilasky/stt/issues/86)（PR [#87](https://github.com/aquilasky/stt/pull/87) 已合并；路线图 PR [#95](https://github.com/aquilasky/stt/pull/95)） | `feature/86-listening-threshold` | 完成 MAN-114 真实麦克风验收并合并手动监听阈值 |
+| 0.5 | `1.1.8+` | Priority-0 自动化 E2E 基建 | [#96](https://github.com/aquilasky/stt/issues/96)（PR [#100](https://github.com/aquilasky/stt/pull/100) 已合并） | `test/96-debug-e2e-audio-harness` | `#if DEBUG` 静音 `AVAudioFile` 注入、脚本化 Mock 云端传输、隔离存储/偏好与全链路自动化 E2E 测试 |
+| 1 | `1.1.9` | 阶段一：缺陷清零 | [#88](https://github.com/aquilasky/stt/issues/88)（PR [#97](https://github.com/aquilasky/stt/pull/97) 已合并） | `fix/88-audio-delivery-coalescing` | 主线程繁忙时音频块保序合并零丢帧，排空尾帧并消除实时回调堆分配 |
+| 2 | `1.1.10` | 阶段一：缺陷清零 | [#89](https://github.com/aquilasky/stt/issues/89)（PR [#99](https://github.com/aquilasky/stt/pull/99) 已合并） | `fix/89-qwen31-stash-and-stabilizer` | 修复重复术语崩溃，补全 Qwen Audio 3.1 `stash`/`heartbeat`，清理 `.provisional` 僵尸段 |
+| 3 | `1.1.11` | 阶段一：缺陷清零 | [#83](https://github.com/aquilasky/stt/issues/83)（PR [#101](https://github.com/aquilasky/stt/pull/101) 已合并） | `fix/83-translation-timeout-and-drain` | 修复长句 8s 超时缺译、支持执行期动态上下文、失败态单句重试及停机优雅排空 |
+| 4 | `1.1.12` | 阶段一：缺陷清零 | [#90](https://github.com/aquilasky/stt/issues/90)（PR [#98](https://github.com/aquilasky/stt/pull/98) 已合并） | `fix/90-usage-calendar-and-config` | 解除 2026 计费年份硬编码限制，连接配置即时持久化，支持应用内清除 DeepSeek Key |
+| 5 | `1.1.13` | 阶段一：缺陷清零 | [#53](https://github.com/aquilasky/stt/issues/53)（PR [#102](https://github.com/aquilasky/stt/pull/102) 已合并） | `fix/53-vad-minimum-statistics` | 语音频带能量比 + 滑动最小统计量防底噪自锁，根治平稳低音量误待机 |
+| 6 | `1.2.0` | 阶段二：实时流式翻译 | [#91](https://github.com/aquilasky/stt/issues/91)（PR [#103](https://github.com/aquilasky/stt/pull/103) 已合并） | `feature/91-live-streaming-translation` | partial 防抖流式翻译、单调 `revision` 淘汰、草稿提升与零跳动字幕渲染 |
+| 7 | `1.3.0` | 阶段三：架构演进 | [#92](https://github.com/aquilasky/stt/issues/92)（PR [#106](https://github.com/aquilasky/stt/pull/106) 已合并） | `feature/92-ringbuffer-reconnect-replay` | 后台音频协调器下沉、弱网死链探测与动态攒批、采样环形缓冲重连补发及去重 |
+| 8 | `1.3.1` | 阶段三：架构演进 | [#93](https://github.com/aquilasky/stt/issues/93)（PR [#104](https://github.com/aquilasky/stt/pull/104) 已合并） | `feature/93-adaptive-smart-segmenter` | 课堂超长从句软/硬上限自然边界切分与 1.5s 微短引子合并 |
+| 9 | `1.3.2` | 阶段三：架构演进 | [#94](https://github.com/aquilasky/stt/issues/94)（PR [#105](https://github.com/aquilasky/stt/pull/105) 已合并） | `feature/94-sqlite-fts-and-proofreading` | 原生 SQLite WAL 增量落盘、FTS5 跨课堂全文检索、单句校对编辑与 Markdown 导出 |
 
 > **暂缓与独立评估项（不混入上述序列）**：
 > - [#82](https://github.com/aquilasky/stt/issues/82)（右上角按钮初始浅色外观问题）：低优先级 UI 外观项，待复现确认后独立处理。

@@ -6,8 +6,8 @@
 
 ### 1.1 严格遵守开发计划
 
-- `docs/DEVELOPMENT_PLAN_1.1.md` 是已完成的 1.1.0 基线；以 `docs/DEVELOPMENT_PLAN_1.1_X.md` 为当前权威开发计划。`docs/DEVELOPMENT_PLAN_1.2.md` 只能在 1.1.1 到 1.1.8 全部完成后生效。
-- 严格按照 1.1.x 的 Feature 1 到 Feature 8，以及随后 1.2.0 的唯一 Feature 顺序开发；前一个 feature 未完成全部质量门禁并获得用户手工测试确认前，不得开始下一个 feature。
+- `docs/DEVELOPMENT_PLAN_1.1.md`（1.1.0）、`docs/DEVELOPMENT_PLAN_1.1_X.md`（1.1.1–1.1.8）、`docs/DEVELOPMENT_PLAN_1.2.md`（1.2.0）以及 `docs/DEVELOPMENT_PLAN_FIX_AND_EVOLUTION.md`（1.1.9–1.3.2）均为已完成基线；后续新迭代必须先立项并更新权威开发计划后再实施。
+- 严格按照权威开发计划中确定的 Feature 顺序推进；前一个 feature 未完成全部质量门禁并获得确认前，不得开始下一个 feature。
 - 不得擅自合并、拆分、跳过、提前实现或扩大 feature 范围。发现计划与代码现状冲突时，先更新计划并向用户说明，再继续实现。
 - `docs/MVP_DEVELOPMENT.md` 描述 1.0 基线架构；`docs/VERSION_CONTROL.md` 和 `docs/MANUAL_TEST_CHECKLIST.md` 分别是版本控制与手工测试的权威规范。
 - 原文识别链路优先。翻译、导出、动画和界面状态不得阻塞或改变音频采集、STT 事件处理和 `TranscriptStabilizer` 的既有行为，除非当前 feature 明确要求改变它。
@@ -115,7 +115,7 @@ swift test
 
 - Debug 与 Release 必须继续使用独立的 Bundle ID、应用配置目录、API Key 和课堂记录。
 - API Key 允许存放在本机明文配置文件中，但配置文件必须被 Git 忽略，并且不得写入日志、课堂记录或导出文件。
-- `Release/`、`Sessions.json`、`APIUsage.json`、`LocalCredentials.json` 和私钥/证书材料必须保持 Git 忽略；扫描发现疑似凭据时明确失败，不得自动删除证据或改写历史。
+- `Release/`、`Sessions.json`、`Sessions.sqlite`、`Sessions.sqlite-wal`、`Sessions.sqlite-shm`、`APIUsage.json`、`LocalCredentials.json` 和私钥/证书材料必须保持 Git 忽略；扫描发现疑似凭据时明确失败，不得自动删除证据或改写历史。
 - 无效的 `Sessions.json` 必须保持原样并报告包含完整路径的明确错误。
 - 不得自动迁移、重命名、隔离、删除、覆盖、修复或替换无效的 `Sessions.json`。
 - 不为旧记录自动回填新字段，也不添加开发计划未要求的隐式格式兼容。
@@ -133,16 +133,13 @@ swift test
 - Release 构建不得意外携带 Debug 配置、Debug 历史记录、开发机 API Key 或其他本机状态。
 - Release 主可执行文件不得包含 coverage/profile runtime、`.profraw` 标记或开发机绝对源码路径；APP、ZIP 和 DMG 均须在本机通过产物检查。
 
-## 8. 当前版本顺序
+## 8. 已完成版本基线与演进顺序
 
-1. `1.1.1`：阿里云端点信任边界校验。
-2. `1.1.2`：本地敏感文件与凭据提交防护。
-3. `1.1.3`：Release coverage 插桩和开发机路径清理。
-4. `1.1.4`：悬浮字幕最新内容下边界追踪。
-5. `1.1.5`：主界面智能跟随。
-6. `1.1.6`：合并初次开始与暂停后继续入口。
-7. `1.1.7`：分离课程配置与 API 配置。
-8. `1.1.8`：本地 API 用量与估算费用。
-9. `1.2.0`：不改变原文链路的低延迟实时翻译。
+1. `1.1.1` ～ `1.1.8`（已完成）：阿里云端点校验、敏感文件防护、Release 隐私清理、浮窗/主界面跟随、会话按钮、配置分离、本地 API 用量与手动监听阈值（#86）。
+2. `1.1.9` ～ `1.1.13`（已完成）：音频保序合并零丢帧（#88）、Qwen 3.1 `stash`/`heartbeat` 与稳定器收尾（#89）、动态上下文与停机排空（#83）、2027 计费日历与配置即时持久化/清理（#90）、语音频带 VAD 与滑动最小统计量（#53），以及 Priority-0 自动化 E2E 基建（#96）。
+3. `1.2.0`（已完成）：不改变原文链路的低延迟实时 SSE 流式翻译与零跳动字幕渲染（#91）。
+4. `1.3.0`（已完成）：后台 `SpeechSessionCoordinator`、弱网 WebSocket 看门狗、45s 内存 `SampleRingBuffer` 重连补发与边界去重（#92）。
+5. `1.3.1`（已完成）：面向课堂长难句的自适应 `SmartSegmenter` 软/硬上限切分与 1.5s 微短引子合并（#93）。
+6. `1.3.2`（已完成）：原生 `SQLite3` WAL 增量存储（`Sessions.sqlite`）、FTS5 跨课堂全文检索、单句校对编辑与双语 Markdown 导出（#94）。
 
-MiMo ASR、系统音频采集、旧记录迁移、自动暂停算法修复和其他未列入计划的能力不得混入上述 feature。
+MiMo ASR、系统音频采集和其他未列入当前计划的能力不得暗自混入维护提交，需在后续计划中独立评估立项。
