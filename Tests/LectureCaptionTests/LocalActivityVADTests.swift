@@ -225,7 +225,16 @@ import Testing
 }
 
 @Test func realQuietHumanSpeechFixtureActivatesWithoutFloorLockWhenAvailable() throws {
-    let fixtureURL = URL(fileURLWithPath: "/Users/aquila/Documents/stt/.build/test-audio/en_speech_quiet_40dbfs.wav")
+    let fixtureURL: URL
+    if let envPath = ProcessInfo.processInfo.environment["LECTURE_CAPTION_QUIET_SPEECH_FIXTURE"], !envPath.isEmpty {
+        fixtureURL = URL(fileURLWithPath: envPath)
+    } else {
+        let repoRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        fixtureURL = repoRoot.appendingPathComponent(".build/test-audio/en_speech_quiet_40dbfs.wav")
+    }
     guard FileManager.default.fileExists(atPath: fixtureURL.path) else {
         // Fixture is local-only (Git-ignored); synthetic 60s and E2E tests cover CI unconditionally.
         return
