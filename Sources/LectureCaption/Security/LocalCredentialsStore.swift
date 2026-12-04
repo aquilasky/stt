@@ -15,7 +15,11 @@ enum LocalCredentialsStoreError: LocalizedError {
 }
 
 struct LocalCredentialsStore: Sendable {
+    #if DEBUG
+    static var `default`: LocalCredentialsStore { LocalCredentialsStore() }
+    #else
     static let `default` = LocalCredentialsStore()
+    #endif
 
     private let fileURL: URL
 

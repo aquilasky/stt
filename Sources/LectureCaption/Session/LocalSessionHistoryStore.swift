@@ -32,7 +32,11 @@ enum LocalSessionHistoryStoreError: LocalizedError {
 }
 
 struct LocalSessionHistoryStore: Sendable {
+    #if DEBUG
+    static var `default`: LocalSessionHistoryStore { LocalSessionHistoryStore() }
+    #else
     static let `default` = LocalSessionHistoryStore()
+    #endif
 
     private let fileURL: URL
 
