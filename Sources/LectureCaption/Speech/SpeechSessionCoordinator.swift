@@ -924,15 +924,15 @@ actor SpeechSessionCoordinator {
         }
         activeProvisionals.removeAll()
 
-        await teardownProvider(provider)
-        let disconnectGeneration = connectionGeneration
+        let disconnectGeneration = await teardownProvider(provider)
         await onEvent(.finalizeProvisionals(persistIfActive: true))
 
         guard shouldMaintainConnection,
+              currentProvider == nil,
               connectionGeneration == disconnectGeneration,
               let settings = activeSettings,
               let configuration = activeConfiguration else {
-            if !shouldMaintainConnection {
+            if !shouldMaintainConnection && currentProvider == nil {
                 await transition(to: .idle)
                 resumeAllDrainWaiters(finished: true)
             }
@@ -945,6 +945,7 @@ actor SpeechSessionCoordinator {
         await transition(to: .reconnecting(attempt: reconnectAttempt))
 
         guard shouldMaintainConnection,
+              currentProvider == nil,
               connectionGeneration == disconnectGeneration else {
             return
         }
@@ -1076,19 +1077,22 @@ actor SpeechSessionCoordinator {
         }
     }
 
-    private func teardownProvider(_ provider: AliyunRealtimeSTTProvider) async {
+    @discardableResult
+    private func teardownProvider(_ provider: AliyunRealtimeSTTProvider) async -> Int {
         if currentProvider === provider {
             connectionGeneration += 1
             currentProvider = nil
+            stabilityResetTask?.cancel()
+            stabilityResetTask = nil
+            sendLoopTask?.cancel()
+            sendLoopTask = nil
+            providerEventsTask?.cancel()
+            providerEventsTask = nil
+            resetTransientConnectionState()
         }
-        stabilityResetTask?.cancel()
-        stabilityResetTask = nil
-        sendLoopTask?.cancel()
-        sendLoopTask = nil
-        providerEventsTask?.cancel()
-        providerEventsTask = nil
-        resetTransientConnectionState()
+        let generationBeforeStop = connectionGeneration
         await provider.stop()
+        return generationBeforeStop
     }
 
     private func resetTransientConnectionState() {
