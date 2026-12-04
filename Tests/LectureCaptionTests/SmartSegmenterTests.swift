@@ -225,6 +225,19 @@ struct SmartSegmenterTests {
             newUtterance: unrelated
         )
         #expect(reset == unrelated.startIndex)
+
+        // Long 600+ scalar prefix with a minor ASR revision remaps cleanly via single-pass DP.
+        let longPrefix = (1...80).map { "academicword\($0)" }.joined(separator: " ")
+        let longOld = longPrefix + " remaining clause here"
+        let longOldConsumed = longOld.range(of: "academicword80")!.upperBound
+        let longRevised = longPrefix.replacingOccurrences(of: "academicword12", with: "academicwords12")
+            + ", remaining clause here and more."
+        let longMapped = SmartSegmenter.remapConsumedPrefixIndex(
+            oldUtterance: longOld,
+            oldConsumed: longOldConsumed,
+            newUtterance: longRevised
+        )
+        #expect(String(longRevised[longMapped...]) == "remaining clause here and more.")
     }
 
     @Test func microIntroMergesWithinWindowAutoCommitsAfterGapAndFlushesOnFinalize() {

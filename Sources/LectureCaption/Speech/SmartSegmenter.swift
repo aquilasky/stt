@@ -338,16 +338,30 @@ enum SmartSegmenter {
             return skipTrailingPunctuationAndSpaces(in: newUtterance, from: rawEndIndexes[k - 1])
         }
 
-        // 2. Fuzzy prefix match within ±max(2, k/4) window (tolerates minor ASR revisions in committed prefix).
+        // 2. Single-pass Levenshtein DP across 0...maxCand so every candidate length in
+        //    minCand...maxCand is scored in O(k * maxCand) with zero prefix slice allocations.
         let deltaAllowance = max(2, k / 4)
         let minCand = max(1, k - deltaAllowance)
         let maxCand = min(sigCount, k + deltaAllowance)
         guard minCand <= maxCand else { return newUtterance.startIndex }
 
+        var prev = Array(0...maxCand)
+        var curr = Array(repeating: 0, count: maxCand + 1)
+        for i in 1...k {
+            curr[0] = i
+            let ca = oldNorm[i - 1]
+            for j in 1...maxCand {
+                let cost = ca == newNorm[j - 1] ? 0 : 1
+                curr[j] = min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost)
+            }
+            swap(&prev, &curr)
+        }
+
         var bestCandLen = -1
         var bestSimilarity = 0.0
         for candLen in minCand...maxCand {
-            let similarity = normalizedSimilarity(oldNorm, Array(newNorm.prefix(candLen)))
+            let maxLen = max(k, candLen)
+            let similarity = max(0.0, min(1.0, 1.0 - Double(prev[candLen]) / Double(maxLen)))
             if similarity > bestSimilarity + 1e-6 {
                 bestSimilarity = similarity
                 bestCandLen = candLen
@@ -576,23 +590,5 @@ enum SmartSegmenter {
         }
 
         return cursor
-    }
-
-    private static func normalizedSimilarity(_ a: [Character], _ b: [Character]) -> Double {
-        if a == b { return 1.0 }
-        let maxLen = max(a.count, b.count)
-        guard maxLen > 0 else { return 1.0 }
-        var prev = Array(0...b.count)
-        var curr = Array(repeating: 0, count: b.count + 1)
-        for i in 1...a.count {
-            curr[0] = i
-            let ca = a[i - 1]
-            for j in 1...b.count {
-                let cost = ca == b[j - 1] ? 0 : 1
-                curr[j] = min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost)
-            }
-            swap(&prev, &curr)
-        }
-        return max(0.0, min(1.0, 1.0 - Double(prev[b.count]) / Double(maxLen)))
     }
 }
