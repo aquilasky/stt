@@ -95,29 +95,27 @@ enum DebugFixtureHarness {
     static let trailingSilenceKey = "LECTURE_CAPTION_DEBUG_TRAILING_SILENCE_SEC"
     static let fixtureScriptKey = "LECTURE_CAPTION_DEBUG_FIXTURE_SCRIPT"
 
-    private static let environmentState = LockedEnvironmentOverride()
+    @TaskLocal private static var taskEnvironmentOverride: [String: String]?
 
-    static func withEnvironment<T>(
+    @MainActor
+    static func withEnvironment<T: Sendable>(
         _ values: [String: String],
-        isolation: isolated (any Actor)? = #isolation,
-        operation: () async throws -> T
+        operation: @MainActor () async throws -> T
     ) async rethrows -> T {
-        let previous = environmentState.replace(with: values)
-        defer { environmentState.restore(previous) }
-        return try await operation()
+        try await $taskEnvironmentOverride.withValue(values) {
+            try await operation()
+        }
     }
 
     static func withEnvironment<T>(
         _ values: [String: String],
         operation: () throws -> T
     ) rethrows -> T {
-        let previous = environmentState.replace(with: values)
-        defer { environmentState.restore(previous) }
-        return try operation()
+        try $taskEnvironmentOverride.withValue(values, operation: operation)
     }
 
     static func environmentValue(for key: String) -> String? {
-        let environment = environmentState.current() ?? ProcessInfo.processInfo.environment
+        let environment = taskEnvironmentOverride ?? ProcessInfo.processInfo.environment
         guard let value = environment[key]?.trimmingCharacters(in: .whitespacesAndNewlines),
               !value.isEmpty else {
             return nil
@@ -198,13 +196,7 @@ enum DebugFixtureHarness {
         let transport = FixtureAliyunWebSocketTransport(scriptResult: scriptResult)
         return AliyunRealtimeSTTProvider(
             settings: settings,
-            apiKeyLoader: {
-                if let saved = try? LocalCredentialsStore.default.loadDashScopeAPIKey(),
-                   !saved.isEmpty {
-                    return saved
-                }
-                return "fixture-dashscope-key"
-            },
+            apiKeyLoader: { "fixture-dashscope-key" },
             transport: transport,
             usageStore: usageStore,
             sessionID: sessionID
@@ -219,13 +211,7 @@ enum DebugFixtureHarness {
         let transport = FixtureDeepSeekHTTPTransport(scriptResult: scriptResult)
         return DeepSeekTranslationProvider(
             settings: settings,
-            apiKeyLoader: {
-                if let saved = try? LocalCredentialsStore.default.loadDeepSeekAPIKey(),
-                   !saved.isEmpty {
-                    return saved
-                }
-                return "fixture-deepseek-key"
-            },
+            apiKeyLoader: { "fixture-deepseek-key" },
             transport: transport
         )
     }
@@ -291,9 +277,6 @@ final class FileAudioCapture: AudioCaptureService, @unchecked Sendable {
         }
 
         stop()
-        lock.withLock {
-            running = true
-        }
 
         let fileBox = SendableAudioFileBox(audioFile)
         let formatBox = SendableAudioFormatBox(format)
@@ -301,72 +284,65 @@ final class FileAudioCapture: AudioCaptureService, @unchecked Sendable {
         let trailingFrames = Int64((trailingSilenceSeconds * format.sampleRate).rounded())
         let playbackSpeed = speed
 
-        let task = Task.detached(priority: .userInitiated) { [weak self] in
-            defer { self?.markStopped() }
-            var emittedFrames: Int64 = 0
-            let sampleRate = formatBox.format.sampleRate
+        lock.withLock {
+            running = true
+            playbackTask = Task(priority: .userInitiated) { [weak self] in
+                defer { self?.markStopped() }
+                var emittedFrames: Int64 = 0
+                let sampleRate = formatBox.format.sampleRate
 
-            while !Task.isCancelled, shouldContinue(), self?.isRunning == true,
-                  fileBox.file.framePosition < totalFileFrames {
-                let remaining = totalFileFrames - fileBox.file.framePosition
-                let framesToRead = AVAudioFrameCount(min(Int64(chunkFrames), remaining))
-                guard let buffer = AVAudioPCMBuffer(pcmFormat: formatBox.format, frameCapacity: framesToRead) else {
-                    break
-                }
-                do {
-                    try fileBox.file.read(into: buffer, frameCount: framesToRead)
-                } catch {
-                    break
-                }
-                guard buffer.frameLength > 0 else { break }
-
-                let audioTime = AVAudioTime(sampleTime: emittedFrames, atRate: sampleRate)
-                onBuffer(buffer, audioTime)
-                emittedFrames += Int64(buffer.frameLength)
-
-                let sleepSeconds = Double(buffer.frameLength) / sampleRate / playbackSpeed
-                if sleepSeconds > 0 {
+                while !Task.isCancelled, shouldContinue(), self?.isRunning == true,
+                      fileBox.file.framePosition < totalFileFrames {
+                    let remaining = totalFileFrames - fileBox.file.framePosition
+                    let framesToRead = AVAudioFrameCount(min(Int64(chunkFrames), remaining))
+                    guard let buffer = AVAudioPCMBuffer(pcmFormat: formatBox.format, frameCapacity: framesToRead) else {
+                        break
+                    }
                     do {
-                        try await Task.sleep(for: .nanoseconds(Int64((sleepSeconds * 1_000_000_000).rounded())))
+                        try fileBox.file.read(into: buffer, frameCount: framesToRead)
                     } catch {
-                        return
+                        break
+                    }
+                    guard buffer.frameLength > 0 else { break }
+
+                    let audioTime = AVAudioTime(sampleTime: emittedFrames, atRate: sampleRate)
+                    onBuffer(buffer, audioTime)
+                    emittedFrames += Int64(buffer.frameLength)
+
+                    let sleepSeconds = Double(buffer.frameLength) / sampleRate / playbackSpeed
+                    if sleepSeconds > 0 {
+                        do {
+                            try await Task.sleep(for: .nanoseconds(Int64((sleepSeconds * 1_000_000_000).rounded())))
+                        } catch {
+                            return
+                        }
+                    }
+                }
+
+                var remainingSilence = trailingFrames
+                while !Task.isCancelled, shouldContinue(), self?.isRunning == true, remainingSilence > 0 {
+                    let framesToEmit = AVAudioFrameCount(min(Int64(chunkFrames), remainingSilence))
+                    guard let buffer = AVAudioPCMBuffer(pcmFormat: formatBox.format, frameCapacity: framesToEmit) else {
+                        break
+                    }
+                    buffer.frameLength = framesToEmit
+                    Self.zeroBuffer(buffer)
+
+                    let audioTime = AVAudioTime(sampleTime: emittedFrames, atRate: sampleRate)
+                    onBuffer(buffer, audioTime)
+                    emittedFrames += Int64(framesToEmit)
+                    remainingSilence -= Int64(framesToEmit)
+
+                    let sleepSeconds = Double(framesToEmit) / sampleRate / playbackSpeed
+                    if sleepSeconds > 0 {
+                        do {
+                            try await Task.sleep(for: .nanoseconds(Int64((sleepSeconds * 1_000_000_000).rounded())))
+                        } catch {
+                            return
+                        }
                     }
                 }
             }
-
-            var remainingSilence = trailingFrames
-            while !Task.isCancelled, shouldContinue(), self?.isRunning == true, remainingSilence > 0 {
-                let framesToEmit = AVAudioFrameCount(min(Int64(chunkFrames), remainingSilence))
-                guard let buffer = AVAudioPCMBuffer(pcmFormat: formatBox.format, frameCapacity: framesToEmit) else {
-                    break
-                }
-                buffer.frameLength = framesToEmit
-                Self.zeroBuffer(buffer)
-
-                let audioTime = AVAudioTime(sampleTime: emittedFrames, atRate: sampleRate)
-                onBuffer(buffer, audioTime)
-                emittedFrames += Int64(framesToEmit)
-                remainingSilence -= Int64(framesToEmit)
-
-                let sleepSeconds = Double(framesToEmit) / sampleRate / playbackSpeed
-                if sleepSeconds > 0 {
-                    do {
-                        try await Task.sleep(for: .nanoseconds(Int64((sleepSeconds * 1_000_000_000).rounded())))
-                    } catch {
-                        return
-                    }
-                }
-            }
-        }
-
-        let cancelledBeforeInstall = lock.withLock { () -> Bool in
-            guard running else { return true }
-            playbackTask = task
-            return false
-        }
-        if cancelledBeforeInstall {
-            task.cancel()
-            throw AudioCaptureError.startCancelled
         }
 
         guard shouldContinue() else {
@@ -415,7 +391,7 @@ actor FixtureAliyunWebSocketTransport: AliyunWebSocketTransport {
     private var hasScheduledTermination = false
     private var queuedMessages: [String] = []
     private var receiveWaiter: CheckedContinuation<String, Error>?
-    private var lastEmissionTask: Task<Void, Never>?
+    private var scheduledEmissionTasks: [Task<Void, Never>] = []
 
     init(scriptResult: Result<DebugFixtureScript, Error>) {
         self.scriptResult = scriptResult
@@ -502,8 +478,10 @@ actor FixtureAliyunWebSocketTransport: AliyunWebSocketTransport {
     func close() async {
         isClosed = true
         isConnected = false
-        lastEmissionTask?.cancel()
-        lastEmissionTask = nil
+        for task in scheduledEmissionTasks {
+            task.cancel()
+        }
+        scheduledEmissionTasks.removeAll()
         cancelReceiveWaiter()
     }
 
@@ -550,8 +528,8 @@ actor FixtureAliyunWebSocketTransport: AliyunWebSocketTransport {
         let finishDelayMS = script?.asr?.finishDelayMS ?? 0
         let failure = script?.asr?.failure
 
-        let previousTask = lastEmissionTask
-        lastEmissionTask = Task {
+        let previousTask = scheduledEmissionTasks.last
+        let task = Task {
             await previousTask?.value
             guard !Task.isCancelled else { return }
 
@@ -581,15 +559,16 @@ actor FixtureAliyunWebSocketTransport: AliyunWebSocketTransport {
                 self.enqueueIfOpen(Self.lifecycleEventJSON(event: "task-finished", taskID: taskID))
             }
         }
+        scheduledEmissionTasks.append(task)
     }
 
     private func scheduleEmission(message: String, delayMS: Int) {
-        if delayMS <= 0 && lastEmissionTask == nil {
+        if delayMS <= 0 && scheduledEmissionTasks.isEmpty {
             enqueue(message)
             return
         }
-        let previousTask = lastEmissionTask
-        lastEmissionTask = Task {
+        let previousTask = scheduledEmissionTasks.last
+        let task = Task {
             await previousTask?.value
             guard !Task.isCancelled else { return }
             if delayMS > 0 {
@@ -598,6 +577,7 @@ actor FixtureAliyunWebSocketTransport: AliyunWebSocketTransport {
             }
             self.enqueueIfOpen(message)
         }
+        scheduledEmissionTasks.append(task)
     }
 
     private func enqueueIfOpen(_ message: String) {
@@ -827,29 +807,6 @@ struct FixtureDeepSeekHTTPTransport: DeepSeekHTTPTransport {
 
         struct Message: Encodable {
             let content: String
-        }
-    }
-}
-
-private final class LockedEnvironmentOverride: @unchecked Sendable {
-    private let lock = NSLock()
-    private var override: [String: String]?
-
-    func current() -> [String: String]? {
-        lock.withLock { override }
-    }
-
-    func replace(with values: [String: String]) -> [String: String]? {
-        lock.withLock {
-            let previous = override
-            override = values
-            return previous
-        }
-    }
-
-    func restore(_ previous: [String: String]?) {
-        lock.withLock {
-            override = previous
         }
     }
 }

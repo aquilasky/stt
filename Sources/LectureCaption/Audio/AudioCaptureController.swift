@@ -30,7 +30,9 @@ final class AudioCaptureController: @unchecked Sendable {
                     self.processAndPublish(buffer, at: timestamp, pipeline: activePipeline, diagnostics: diagnostics, generation: generation, onOutput: onOutput)
                 }
             } catch {
-                stop()
+                if isCurrent(generation) {
+                    stop()
+                }
                 throw error
             }
             guard isCurrent(generation) else { fileCapture.stop(); return }
