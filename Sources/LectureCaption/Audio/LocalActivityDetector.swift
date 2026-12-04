@@ -26,6 +26,7 @@ struct LocalActivityDetector {
     private var releaseDuration: TimeInterval = 0
     private var stableActiveDuration: TimeInterval = 0
     private var activeLevelEstimate: Float?
+    private var levelScratchBuffer: [Float] = []
 
     init(
         configuration: LocalActivityConfiguration = .init(),
@@ -113,17 +114,29 @@ struct LocalActivityDetector {
         noiseFloorDBFS = min(max(noiseFloorDBFS, floorDBFS), configuration.maximumAdaptiveNoiseDBFS)
     }
 
-    private func calculateLevelDBFS(_ data: Data) -> Float {
-        guard !data.isEmpty else { return floorDBFS }
+    private mutating func calculateLevelDBFS(_ data: Data) -> Float {
+        let sampleCount = data.count / MemoryLayout<Int16>.size
+        guard sampleCount > 0 else { return floorDBFS }
 
-        let normalized: [Float] = data.withUnsafeBytes { rawBuffer in
-            let samples = rawBuffer.bindMemory(to: Int16.self)
-            return samples.map { Float($0) / Float(Int16.max) }
+        if levelScratchBuffer.count < sampleCount {
+            levelScratchBuffer = [Float](repeating: 0, count: sampleCount)
         }
-        guard !normalized.isEmpty else { return floorDBFS }
 
         var meanSquare: Float = 0
-        vDSP_measqv(normalized, 1, &meanSquare, vDSP_Length(normalized.count))
+        var scale = Float(Int16.max)
+        let count = vDSP_Length(sampleCount)
+
+        data.withUnsafeBytes { rawBuffer in
+            let samples = rawBuffer.bindMemory(to: Int16.self)
+            guard samples.count >= sampleCount, let inputBase = samples.baseAddress else { return }
+            levelScratchBuffer.withUnsafeMutableBufferPointer { scratch in
+                guard let scratchBase = scratch.baseAddress else { return }
+                vDSP_vflt16(inputBase, 1, scratchBase, 1, count)
+                vDSP_vsdiv(scratchBase, 1, &scale, scratchBase, 1, count)
+                vDSP_measqv(scratchBase, 1, &meanSquare, count)
+            }
+        }
+
         let rms = sqrt(meanSquare)
         guard rms > 0 else { return floorDBFS }
         return max(20 * log10(rms), floorDBFS)

@@ -32,7 +32,8 @@ final class AudioPipeline: @unchecked Sendable {
 
     func process(
         buffer: AVAudioPCMBuffer,
-        startedAt: TimeInterval
+        startedAt: TimeInterval,
+        includePreRollWhenActive: Bool = false
     ) throws -> AudioPipelineOutput? {
         try lock.withLock {
             let frame = try converter.convert(buffer, sequence: nextInputSequence, startedAt: startedAt)
@@ -43,12 +44,15 @@ final class AudioPipeline: @unchecked Sendable {
             let measurement = detector.process(frame)
             let chunks = chunker.append(frame)
             let endedAt = frame.startedAt + frame.duration
+            let shouldMaterializePreRoll = !measurement.isActive
+                || measurement.event == .started
+                || includePreRollWhenActive
 
             return AudioPipelineOutput(
                 levelDBFS: measurement.levelDBFS,
                 isInputActive: measurement.isActive,
                 activityEvent: measurement.event,
-                preRollData: preRoll.data,
+                preRollData: shouldMaterializePreRoll ? preRoll.data : nil,
                 chunks: chunks,
                 endedAt: endedAt
             )
