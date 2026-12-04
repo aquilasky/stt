@@ -29,13 +29,23 @@ enum FloatingCaptionDisplayMode: String, CaseIterable, Identifiable, Sendable {
         }
     }
 
-    func visibleSegments(from segments: [CaptionSegment], maximumCount: Int = 3) -> [CaptionSegment] {
+    func visibleSegments(
+        from segments: [CaptionSegment],
+        liveDrafts: [UUID: LiveTranslationDraft] = [:],
+        maximumCount: Int = 3
+    ) -> [CaptionSegment] {
         let matchingSegments: [CaptionSegment]
         switch self {
         case .bilingual, .sourceOnly:
             matchingSegments = segments
         case .translationOnly:
-            matchingSegments = segments.filter { $0.translatedText != nil }
+            matchingSegments = segments.filter { segment in
+                if segment.translatedText != nil { return true }
+                if let draft = liveDrafts[segment.id], (!draft.text.isEmpty || draft.isAwaitingFirstToken) {
+                    return true
+                }
+                return segment.state == .translating
+            }
         }
 
         return Array(matchingSegments.suffix(max(1, maximumCount)))

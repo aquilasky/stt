@@ -48,6 +48,7 @@ final class AppState {
     var captureError: String?
     var activeSession: LectureSession?
     var captionSegments: [CaptionSegment] = []
+    var liveTranslationDrafts: [UUID: LiveTranslationDraft] = [:]
     var captionFontSize: CGFloat = 18
     var isCaptionTimestampVisible = true
     var isDisplaySleepPreventionEnabled = false
@@ -83,11 +84,12 @@ final class AppState {
     @ObservationIgnored private var preRollEndedAt: TimeInterval?
     @ObservationIgnored private var providerTaskAudioStartedAt: TimeInterval?
     @ObservationIgnored private var sessionTimeline: SessionTimeline?
-    @ObservationIgnored private var translationQueue: TranslationQueue?
+    @ObservationIgnored private var liveTranslationCoordinator: LiveTranslationCoordinator?
     @ObservationIgnored private var translatedSegmentIDs: Set<UUID> = []
     @ObservationIgnored private var inFlightTranslationIDs: Set<UUID> = []
     @ObservationIgnored private var providerFinishWaiters: [UUID: CheckedContinuation<Bool, Never>] = [:]
     @ObservationIgnored private let translationProviderOverride: (any TranslationProvider)?
+    @ObservationIgnored private let partialTranslationDebounce: Duration
     @ObservationIgnored private let stopASRDrainTimeout: Duration
     @ObservationIgnored private let stopTranslationDrainTimeout: Duration
     @ObservationIgnored private let sessionHistoryStore: LocalSessionHistoryStore
@@ -107,18 +109,33 @@ final class AppState {
         #endif
     }
 
+    convenience init() {
+        self.init(
+            sessionHistoryStore: .default,
+            apiUsageStore: APIUsageStore(),
+            listeningPreferences: AppState.defaultListeningPreferences,
+            credentialsStore: .default,
+            translationProvider: nil,
+            partialTranslationDebounce: .milliseconds(220),
+            stopASRDrainTimeout: .milliseconds(2_500),
+            stopTranslationDrainTimeout: .seconds(4)
+        )
+    }
+
     init(
         sessionHistoryStore: LocalSessionHistoryStore = .default,
         apiUsageStore: APIUsageStore = APIUsageStore(),
         listeningPreferences: UserDefaults = AppState.defaultListeningPreferences,
         credentialsStore: LocalCredentialsStore = .default,
         translationProvider: (any TranslationProvider)? = nil,
+        partialTranslationDebounce: Duration = .milliseconds(220),
         stopASRDrainTimeout: Duration = .milliseconds(2_500),
         stopTranslationDrainTimeout: Duration = .seconds(4)
     ) {
         self.listeningPreferences = listeningPreferences
         self.credentialsStore = credentialsStore
         self.translationProviderOverride = translationProvider
+        self.partialTranslationDebounce = partialTranslationDebounce
         self.stopASRDrainTimeout = stopASRDrainTimeout
         self.stopTranslationDrainTimeout = stopTranslationDrainTimeout
         #if DEBUG
@@ -325,9 +342,10 @@ final class AppState {
             translatedSegmentIDs = []
             continuedSourceSessionIDs = []
         }
-        await translationQueue?.cancelAll()
+        await liveTranslationCoordinator?.cancelAll()
         inFlightTranslationIDs.removeAll()
-        self.translationQueue = makeTranslationQueue(generation: generation)
+        liveTranslationDrafts.removeAll()
+        self.liveTranslationCoordinator = makeLiveTranslationCoordinator(generation: generation)
         clearPendingProviderAudio()
         isInputActive = false
         inputLevelDBFS = -96
@@ -395,21 +413,23 @@ final class AppState {
         }
 
         _ = finalizeProviderTranscriptSynchronously()
-        await enqueueCommittedSegmentsForTranslation()
+        await syncLiveTranslationCoordinator()
 
-        let activeQueue = translationQueue
+        let activeCoordinator = liveTranslationCoordinator
         let drained: Bool
-        if let activeQueue {
-            drained = await activeQueue.drain(timeout: stopTranslationDrainTimeout)
+        if let activeCoordinator {
+            await activeCoordinator.cancelUnconfirmedPartials()
+            drained = await activeCoordinator.drain(timeout: stopTranslationDrainTimeout)
         } else {
             drained = true
         }
 
         sessionGeneration += 1
-        self.translationQueue = nil
+        self.liveTranslationCoordinator = nil
         inFlightTranslationIDs.removeAll()
-        if let activeQueue, !drained {
-            await activeQueue.cancelAll()
+        liveTranslationDrafts.removeAll()
+        if let activeCoordinator, !drained {
+            await activeCoordinator.cancelAll()
         }
 
         for index in captionSegments.indices where captionSegments[index].state == .translating {
@@ -581,7 +601,7 @@ final class AppState {
             let applyStarted = RecognitionDiagnostics.now
             applyTranscriptUpdate(transcriptStabilizer.apply(timelineEvent))
             RecognitionDiagnostics.shared.record(.transcriptApplyMS, (RecognitionDiagnostics.now - applyStarted) * 1000)
-            await enqueueCommittedSegmentsForTranslation()
+            await syncLiveTranslationCoordinator()
             if case .final = timelineEvent {
                 saveCurrentSession()
             }
@@ -639,7 +659,7 @@ final class AppState {
 
     private func persistPromotedTranscriptIfActive() async {
         guard phase != .completed, activeSession?.endedAt == nil else { return }
-        await enqueueCommittedSegmentsForTranslation()
+        await syncLiveTranslationCoordinator()
         guard phase != .completed, activeSession?.endedAt == nil else { return }
         saveCurrentSession()
     }
@@ -906,6 +926,7 @@ final class AppState {
                 .map(\.id)
         )
         inFlightTranslationIDs.removeAll()
+        liveTranslationDrafts.removeAll()
         continuedSessionMinimumTimestamp = normalizedSegments
             .flatMap { [$0.startedAt, $0.endedAt ?? $0.startedAt] }
             .max() ?? 0
@@ -956,38 +977,44 @@ final class AppState {
             || (segment.state == .translating && !inFlightTranslationIDs.contains(segmentID))
         guard isRetryable, !inFlightTranslationIDs.contains(segmentID) else { return }
 
-        let queue = ensureTranslationQueue()
+        let coordinator = ensureLiveTranslationCoordinator()
         let generation = sessionGeneration
         captionSegments[index].state = .translating
         translatedSegmentIDs.insert(segmentID)
         inFlightTranslationIDs.insert(segmentID)
         let request = makeTranslationRequest(for: segment)
         Task { [weak self] in
-            guard let self, self.sessionGeneration == generation, self.translationQueue === queue else { return }
-            await queue.enqueue(request)
+            guard let self,
+                  self.sessionGeneration == generation,
+                  self.liveTranslationCoordinator === coordinator else {
+                return
+            }
+            let event = await coordinator.enqueueFinalRetry(request)
+            self.receiveLiveTranslationEvent(event, generation: generation)
         }
     }
 
-    private func ensureTranslationQueue() -> TranslationQueue {
-        if let translationQueue {
-            return translationQueue
+    private func ensureLiveTranslationCoordinator() -> LiveTranslationCoordinator {
+        if let liveTranslationCoordinator {
+            return liveTranslationCoordinator
         }
-        let queue = makeTranslationQueue(generation: sessionGeneration)
-        self.translationQueue = queue
-        return queue
+        let coordinator = makeLiveTranslationCoordinator(generation: sessionGeneration)
+        self.liveTranslationCoordinator = coordinator
+        return coordinator
     }
 
-    private func makeTranslationQueue(generation: Int) -> TranslationQueue {
+    private func makeLiveTranslationCoordinator(generation: Int) -> LiveTranslationCoordinator {
         let provider = translationProviderOverride ?? DeepSeekTranslationProvider.localCredentialsBacked(store: credentialsStore)
-        return TranslationQueue(
+        return LiveTranslationCoordinator(
             provider: provider,
             usageStore: apiUsageStore,
             sessionID: activeSession?.id,
+            partialDebounceInterval: partialTranslationDebounce,
             contextResolver: { [weak self] segmentID in
                 await self?.recentTranslationContext(for: segmentID) ?? []
             },
             onEvent: { [weak self] event in
-                await self?.receiveTranslationEvent(event, generation: generation)
+                await self?.receiveLiveTranslationEvent(event, generation: generation)
             }
         )
     }
@@ -1016,30 +1043,33 @@ final class AppState {
             .map { TranslationContextSegment(sourceText: $0.sourceText, translatedText: $0.translatedText) }
     }
 
-    private func receiveTranslationEvent(_ event: TranslationQueueEvent, generation: Int) {
-        guard sessionGeneration == generation, translationQueue != nil else { return }
-        applyTranslationEvent(event)
+    private func syncLiveTranslationCoordinator() async {
+        guard !isDeepSeekTranslationDisabled else { return }
+        guard let coordinator = liveTranslationCoordinator else { return }
+        let generation = sessionGeneration
+        let snapshot = captionSegments
+        let alreadyTranslated = translatedSegmentIDs
+        let context = LiveTranslationContextSnapshot(
+            courseName: courseName,
+            topic: topic,
+            glossary: glossary,
+            sourceLanguage: sourceLanguage,
+            targetLanguage: targetLanguage
+        )
+        let immediateEvents = await coordinator.observe(
+            segments: snapshot,
+            context: context,
+            alreadyTranslatedSegmentIDs: alreadyTranslated
+        )
+        guard sessionGeneration == generation, liveTranslationCoordinator === coordinator else { return }
+        for event in immediateEvents {
+            applyLiveTranslationEvent(event)
+        }
     }
 
-    private func enqueueCommittedSegmentsForTranslation() async {
-        guard !isDeepSeekTranslationDisabled else { return }
-        guard let translationQueue else { return }
-        let confirmedSegments = captionSegments.filter { $0.state != .provisional }
-        let segmentsToTranslate = confirmedSegments
-            .filter { $0.state == .committed && !translatedSegmentIDs.contains($0.id) }
-            .sorted { $0.sequence < $1.sequence }
-        var requests: [TranslationRequest] = []
-
-        for segment in segmentsToTranslate {
-            translatedSegmentIDs.insert(segment.id)
-            guard let index = captionSegments.firstIndex(where: { $0.id == segment.id }) else { continue }
-            captionSegments[index].state = .translating
-            inFlightTranslationIDs.insert(segment.id)
-            requests.append(makeTranslationRequest(for: segment))
-        }
-        if !requests.isEmpty {
-            await translationQueue.enqueue(requests)
-        }
+    private func receiveLiveTranslationEvent(_ event: LiveTranslationEvent, generation: Int) {
+        guard sessionGeneration == generation, liveTranslationCoordinator != nil else { return }
+        applyLiveTranslationEvent(event)
     }
 
     private func applyTranscriptUpdate(_ updatedSegments: [CaptionSegment]) {
@@ -1055,6 +1085,8 @@ final class AppState {
             }
             return merged
         }
+        let presentIDs = Set(captionSegments.map(\.id))
+        liveTranslationDrafts = liveTranslationDrafts.filter { presentIDs.contains($0.key) }
     }
 
     private var isDeepSeekTranslationDisabled: Bool {
@@ -1071,16 +1103,40 @@ final class AppState {
         return (try? credentialsStore.loadDeepSeekAPIKey())?.isEmpty != false
     }
 
-    private func applyTranslationEvent(_ event: TranslationQueueEvent) {
+    private func applyLiveTranslationEvent(_ event: LiveTranslationEvent) {
         switch event {
-        case let .translated(segmentID, text):
+        case let .draftUpdated(segmentID, draft):
+            guard let segment = captionSegments.first(where: { $0.id == segmentID }),
+                  segment.translatedText == nil else {
+                return
+            }
+            liveTranslationDrafts[segmentID] = draft
+
+        case let .draftCleared(segmentID):
+            liveTranslationDrafts.removeValue(forKey: segmentID)
+
+        case let .finalStarted(segmentID):
+            translatedSegmentIDs.insert(segmentID)
+            inFlightTranslationIDs.insert(segmentID)
+            guard let index = captionSegments.firstIndex(where: { $0.id == segmentID }),
+                  captionSegments[index].state != .provisional,
+                  captionSegments[index].translatedText == nil else {
+                return
+            }
+            captionSegments[index].state = .translating
+
+        case let .finalTranslated(segmentID, text):
             inFlightTranslationIDs.remove(segmentID)
+            translatedSegmentIDs.insert(segmentID)
+            liveTranslationDrafts.removeValue(forKey: segmentID)
             guard let index = captionSegments.firstIndex(where: { $0.id == segmentID }) else { return }
             captionSegments[index].translatedText = text
             captionSegments[index].state = .completed
             saveCurrentSession()
-        case let .failed(segmentID):
+
+        case let .finalFailed(segmentID):
             inFlightTranslationIDs.remove(segmentID)
+            liveTranslationDrafts.removeValue(forKey: segmentID)
             guard let index = captionSegments.firstIndex(where: { $0.id == segmentID }) else { return }
             captionSegments[index].state = .translationFailed
             saveCurrentSession()
