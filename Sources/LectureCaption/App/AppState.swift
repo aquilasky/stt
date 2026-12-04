@@ -93,6 +93,7 @@ final class AppState {
     @ObservationIgnored private let sessionHistoryWriter: LocalSessionHistoryWriter
     @ObservationIgnored private var sessionHistoryEventsTask: Task<Void, Never>?
     @ObservationIgnored private var sessionHistoryRevision = 0
+    @ObservationIgnored private var persistedActiveSessionIDs: Set<UUID> = []
     @ObservationIgnored private let idleDisplaySleepActivity = IdleDisplaySleepActivity()
     @ObservationIgnored private var isContinuationPrepared = false
     @ObservationIgnored private var continuedSessionMinimumTimestamp: TimeInterval = 0
@@ -653,10 +654,21 @@ final class AppState {
             let updatedCommittedCount = captionSegments.reduce(into: 0) { count, segment in
                 if segment.state != .provisional { count += 1 }
             }
+            let committedDelta = updatedCommittedCount - previousCommittedCount
             if case .final = timelineEvent {
-                saveCurrentSession()
-            } else if updatedCommittedCount > previousCommittedCount {
-                saveCurrentSession()
+                if committedDelta <= 1,
+                   let latestFinal = captionSegments.last(where: { $0.state != .provisional }) {
+                    saveUpdatedSegment(latestFinal)
+                } else {
+                    saveCurrentSession()
+                }
+            } else if committedDelta > 0 {
+                if committedDelta == 1,
+                   let latestCommitted = captionSegments.last(where: { $0.state != .provisional }) {
+                    saveUpdatedSegment(latestCommitted)
+                } else {
+                    saveCurrentSession()
+                }
             }
 
         case let .finalizeProvisionals(persistIfActive):
@@ -760,6 +772,7 @@ final class AppState {
 
     func saveCurrentSession() {
         guard let pendingSave = makeCurrentSessionSave() else { return }
+        persistedActiveSessionIDs.insert(pendingSave.record.id)
         Task { [sessionHistoryWriter] in
             await sessionHistoryWriter.submit(
                 pendingSave.record,
@@ -767,6 +780,112 @@ final class AppState {
                 markingMergedSourceIDs: pendingSave.mergedSourceIDs
             )
         }
+    }
+
+    private func saveUpdatedSegment(_ segment: CaptionSegment) {
+        guard segment.state != .provisional,
+              let session = activeSession else { return }
+        guard persistedActiveSessionIDs.contains(session.id) else {
+            saveCurrentSession()
+            return
+        }
+        let savedSegments = captionSegments
+            .filter { $0.state != .provisional }
+            .sorted { $0.sequence < $1.sequence }
+        guard !savedSegments.isEmpty else { return }
+
+        let record = SavedLectureSession(session: session, segments: savedSegments)
+        savedSessions.removeAll { $0.id == record.id }
+        savedSessions.append(record)
+        savedSessions.sort { $0.startedAt > $1.startedAt }
+
+        let mergedIDs = continuedSourceSessionIDs
+        Task { [sessionHistoryWriter] in
+            await sessionHistoryWriter.submitSegment(
+                segment,
+                in: session,
+                markingMergedSourceIDs: mergedIDs
+            )
+        }
+    }
+
+    func searchSavedSessions(query: String, limit: Int = 100) -> [SessionSearchHit] {
+        do {
+            return try sessionHistoryStore.search(query: query, limit: limit)
+        } catch {
+            captureError = "无法搜索本地课堂记录。\n\(error.localizedDescription)"
+            return []
+        }
+    }
+
+    @discardableResult
+    func editSegment(
+        sessionID: UUID,
+        segmentID: UUID,
+        sourceText: String,
+        translatedText: String?
+    ) -> Bool {
+        let cleanSource = sourceText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanSource.isEmpty else { return false }
+        let cleanTranslation = translatedText?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalizedTranslation = (cleanTranslation?.isEmpty == false) ? cleanTranslation : nil
+
+        let liveIndex = (activeSession?.id == sessionID)
+            ? captionSegments.firstIndex(where: { $0.id == segmentID })
+            : nil
+        let savedSessionIndex = savedSessions.firstIndex(where: { $0.id == sessionID })
+        let savedSegmentIndex = savedSessionIndex.flatMap { sIdx in
+            savedSessions[sIdx].segments.firstIndex(where: { $0.id == segmentID })
+        }
+
+        let existingSegment: CaptionSegment
+        let targetSession: LectureSession
+        if let liveIndex, let activeSession {
+            existingSegment = captionSegments[liveIndex]
+            targetSession = activeSession
+        } else if let savedSessionIndex, let savedSegmentIndex {
+            existingSegment = savedSessions[savedSessionIndex].segments[savedSegmentIndex]
+            targetSession = savedSessions[savedSessionIndex].session
+        } else {
+            return false
+        }
+
+        guard existingSegment.isEditableByUser else { return false }
+
+        var updated = existingSegment
+        updated.sourceText = cleanSource
+        updated.translatedText = normalizedTranslation
+        updated.userEdited = true
+        updated.revision += 1
+        if normalizedTranslation != nil {
+            updated.state = .completed
+        } else if updated.state == .completed {
+            updated.state = .committed
+        }
+
+        do {
+            try sessionHistoryStore.upsertSegment(updated, in: targetSession)
+        } catch {
+            captureError = "无法保存校对结果。\n\(error.localizedDescription)"
+            return false
+        }
+
+        if let liveIndex {
+            captionSegments[liveIndex] = updated
+            translatedSegmentIDs.insert(segmentID)
+            inFlightTranslationIDs.remove(segmentID)
+            liveTranslationDrafts.removeValue(forKey: segmentID)
+        }
+        if let savedSessionIndex, let savedSegmentIndex {
+            var segments = savedSessions[savedSessionIndex].segments
+            segments[savedSegmentIndex] = updated
+            savedSessions[savedSessionIndex] = SavedLectureSession(
+                session: savedSessions[savedSessionIndex].session,
+                segments: segments,
+                mergedIntoStartedAt: savedSessions[savedSessionIndex].mergedIntoStartedAt
+            )
+        }
+        return true
     }
 
     private func makeCurrentSessionSave() -> (
@@ -827,7 +946,9 @@ final class AppState {
                 translatedText: segment.translatedText,
                 startedAt: segment.startedAt,
                 endedAt: segment.endedAt,
-                state: normalizedState
+                state: normalizedState,
+                userEdited: segment.userEdited,
+                revision: segment.revision
             )
         }
 
@@ -895,7 +1016,7 @@ final class AppState {
         guard !isDeepSeekTranslationDisabled else { return }
         guard let index = captionSegments.firstIndex(where: { $0.id == segmentID }) else { return }
         let segment = captionSegments[index]
-        guard segment.translatedText == nil else { return }
+        guard !segment.userEdited, segment.translatedText == nil else { return }
         let isRetryable = segment.state == .translationFailed
             || (segment.state == .translating && !inFlightTranslationIDs.contains(segmentID))
         guard isRetryable, !inFlightTranslationIDs.contains(segmentID) else { return }
@@ -995,16 +1116,21 @@ final class AppState {
         applyLiveTranslationEvent(event)
     }
 
-    private func applyTranscriptUpdate(_ updatedSegments: [CaptionSegment]) {
-        let translations = Dictionary(
-            uniqueKeysWithValues: captionSegments.map { ($0.id, ($0.translatedText, $0.state)) }
+    func applyTranscriptUpdate(_ updatedSegments: [CaptionSegment]) {
+        let existingByID = Dictionary(
+            uniqueKeysWithValues: captionSegments.map { ($0.id, $0) }
         )
         captionSegments = updatedSegments.map { segment in
-            guard let (translation, state) = translations[segment.id] else { return segment }
+            guard let existing = existingByID[segment.id] else { return segment }
+            if existing.userEdited {
+                return existing
+            }
             var merged = segment
-            merged.translatedText = translation
-            if state == .translating || state == .completed || state == .translationFailed {
-                merged.state = state
+            merged.translatedText = existing.translatedText
+            merged.userEdited = existing.userEdited
+            merged.revision = existing.revision
+            if existing.state == .translating || existing.state == .completed || existing.state == .translationFailed {
+                merged.state = existing.state
             }
             return merged
         }
@@ -1026,10 +1152,11 @@ final class AppState {
         return (try? credentialsStore.loadDeepSeekAPIKey())?.isEmpty != false
     }
 
-    private func applyLiveTranslationEvent(_ event: LiveTranslationEvent) {
+    func applyLiveTranslationEvent(_ event: LiveTranslationEvent) {
         switch event {
         case let .draftUpdated(segmentID, draft):
             guard let segment = captionSegments.first(where: { $0.id == segmentID }),
+                  !segment.userEdited,
                   segment.translatedText == nil else {
                 return
             }
@@ -1042,6 +1169,7 @@ final class AppState {
             translatedSegmentIDs.insert(segmentID)
             inFlightTranslationIDs.insert(segmentID)
             guard let index = captionSegments.firstIndex(where: { $0.id == segmentID }),
+                  !captionSegments[index].userEdited,
                   captionSegments[index].state != .provisional,
                   captionSegments[index].translatedText == nil else {
                 return
@@ -1052,17 +1180,19 @@ final class AppState {
             inFlightTranslationIDs.remove(segmentID)
             translatedSegmentIDs.insert(segmentID)
             liveTranslationDrafts.removeValue(forKey: segmentID)
-            guard let index = captionSegments.firstIndex(where: { $0.id == segmentID }) else { return }
+            guard let index = captionSegments.firstIndex(where: { $0.id == segmentID }),
+                  !captionSegments[index].userEdited else { return }
             captionSegments[index].translatedText = text
             captionSegments[index].state = .completed
-            saveCurrentSession()
+            saveUpdatedSegment(captionSegments[index])
 
         case let .finalFailed(segmentID):
             inFlightTranslationIDs.remove(segmentID)
             liveTranslationDrafts.removeValue(forKey: segmentID)
-            guard let index = captionSegments.firstIndex(where: { $0.id == segmentID }) else { return }
+            guard let index = captionSegments.firstIndex(where: { $0.id == segmentID }),
+                  !captionSegments[index].userEdited else { return }
             captionSegments[index].state = .translationFailed
-            saveCurrentSession()
+            saveUpdatedSegment(captionSegments[index])
         }
     }
 }

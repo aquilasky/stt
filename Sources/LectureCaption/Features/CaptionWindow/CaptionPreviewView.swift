@@ -9,6 +9,9 @@ struct CaptionPreviewView: View {
     var followsLiveCaptions = true
     var liveDrafts: [UUID: LiveTranslationDraft] = [:]
     var onRetryTranslation: ((UUID) -> Void)? = nil
+    var scrollToSegmentID: UUID? = nil
+    var highlightedSegmentID: UUID? = nil
+    var onEditSegment: ((CaptionSegment) -> Void)? = nil
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var followState = CaptionFollowState()
 
@@ -45,7 +48,9 @@ struct CaptionPreviewView: View {
                                                 isProvisional: segment.state == .provisional
                                             ),
                                             liveDraft: followsLiveCaptions ? liveDrafts[segment.id] : nil,
-                                            onRetryTranslation: effectiveRetryTranslation
+                                            onRetryTranslation: effectiveRetryTranslation,
+                                            isHighlighted: highlightedSegmentID == segment.id,
+                                            onEditSegment: onEditSegment
                                         )
                                         .id(segment.id)
                                     }
@@ -84,10 +89,19 @@ struct CaptionPreviewView: View {
                             }
                         }
                         .onAppear {
-                            scrollToFocusedSegment(using: scrollProxy, animated: false)
+                            if let scrollToSegmentID {
+                                scrollProxy.scrollTo(scrollToSegmentID, anchor: .center)
+                            } else {
+                                scrollToFocusedSegment(using: scrollProxy, animated: false)
+                            }
+                        }
+                        .onChange(of: scrollToSegmentID) { _, targetID in
+                            if let targetID {
+                                scrollProxy.scrollTo(targetID, anchor: .center)
+                            }
                         }
                         .onChange(of: focusAnchor(for: geometry.size)) {
-                            if followState.isFollowing {
+                            if followsLiveCaptions && followState.isFollowing {
                                 scrollToFocusedSegment(using: scrollProxy, animated: true)
                             }
                         }
@@ -310,6 +324,8 @@ struct CaptionPreviewSegmentView: View {
     let focusLevel: CaptionFocusLevel
     var liveDraft: LiveTranslationDraft? = nil
     let onRetryTranslation: ((UUID) -> Void)?
+    var isHighlighted = false
+    var onEditSegment: ((CaptionSegment) -> Void)? = nil
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var heightLock = CaptionHeightLockState()
 
@@ -349,12 +365,40 @@ struct CaptionPreviewSegmentView: View {
         showsTranslationFailure && onRetryTranslation != nil
     }
 
+    var canEditSegment: Bool {
+        segment.isEditableByUser && onEditSegment != nil
+    }
+
     var body: some View {
         VStack(spacing: 8) {
-            if showsTimestamps, let sessionStartedAt {
-                Text(CaptionTimestampFormatter.string(sessionStartedAt: sessionStartedAt, offset: segment.startedAt))
-                    .font(.caption.monospacedDigit())
-                    .foregroundStyle(.tertiary)
+            if (showsTimestamps && sessionStartedAt != nil) || segment.userEdited || canEditSegment {
+                HStack(spacing: 8) {
+                    if showsTimestamps, let sessionStartedAt {
+                        Text(CaptionTimestampFormatter.string(sessionStartedAt: sessionStartedAt, offset: segment.startedAt))
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.tertiary)
+                    }
+                    if segment.userEdited {
+                        Text("已校对")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1)
+                            .background(.quaternary, in: Capsule())
+                            .accessibilityIdentifier("caption.editedBadge.\(segment.id.uuidString)")
+                    }
+                    if canEditSegment, let onEditSegment {
+                        Button("校对") {
+                            onEditSegment(segment)
+                        }
+                        .buttonStyle(.borderless)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .help("双击或点击校对该句原文与译文")
+                        .accessibilityLabel("校对字幕")
+                        .accessibilityIdentifier("caption.editSegment.\(segment.id.uuidString)")
+                    }
+                }
             }
             if segment.state == .provisional {
                 ProvisionalCaptionText(
@@ -416,6 +460,17 @@ struct CaptionPreviewSegmentView: View {
         }
         .textSelection(.enabled)
         .padding(.vertical, 6)
+        .padding(.horizontal, isHighlighted ? 12 : 0)
+        .background(
+            isHighlighted
+                ? RoundedRectangle(cornerRadius: 10).fill(Color.accentColor.opacity(0.12))
+                : nil
+        )
+        .contentShape(Rectangle())
+        .onTapGesture(count: 2) {
+            guard segment.isEditableByUser, let onEditSegment else { return }
+            onEditSegment(segment)
+        }
         .opacity(focusLevel.opacity)
         .scaleEffect(focusLevel == .focused ? 1 : 1)
         .animation(focusAnimation, value: focusLevel)

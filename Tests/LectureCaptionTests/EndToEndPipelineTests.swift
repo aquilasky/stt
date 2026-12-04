@@ -130,8 +130,8 @@ struct EndToEndPipelineTests {
             #expect(appState.phase == .completed)
             #expect(appState.captureError == nil)
 
-            // Verify persisted Sessions.json in isolated storage directory.
-            let sessionsURL = storageDir.appendingPathComponent("Sessions.json")
+            // Verify persisted Sessions.sqlite in isolated storage directory.
+            let sessionsURL = storageDir.appendingPathComponent("Sessions.sqlite")
             #expect(FileManager.default.fileExists(atPath: sessionsURL.path))
             let savedSessions = try LocalSessionHistoryStore(fileURL: sessionsURL).load()
             let saved = try #require(savedSessions.first)
