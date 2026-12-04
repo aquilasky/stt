@@ -2,19 +2,20 @@
 
 LectureCaption 是一款面向课堂和网课的 macOS 实时双语字幕应用。它从默认麦克风采集音频，通过阿里云百炼实时 ASR 显示原文，并可使用 DeepSeek `deepseek-v4-flash` 生成中文译文。
 
-当前版本为 `1.1.3`，支持 macOS 14 及以上版本，仅构建和测试 Apple Silicon (`arm64`)。
+当前版本为 `1.3.2`，支持 macOS 14 及以上版本，仅构建和测试 Apple Silicon (`arm64`)。
 
 ## 功能
 
-- 麦克风实时采集和输入音量显示。
-- 阿里云 `qwen-audio-3.1-asr-flash-streaming` partial/final 原文识别。
-- DeepSeek `deepseek-v4-flash` 异步翻译，支持课程、主题、近期上下文和术语表。
-- 本地输入活动检测，静音后停止云端 ASR，重新说话时带 800 ms 预滚自动恢复。
-- 完整字幕滚动查看、字号调整和本地课堂记录。
-- 阿里云句级时间戳、时间戳显示开关，以及 TXT/JSON 历史记录导出。
-- 主窗口原生全屏、防止系统自动息屏，以及从一条或多条历史记录继续录制。
+- 麦克风实时采集和输入音量显示，主线程繁忙时保序合并音频块并排空尾帧。
+- 阿里云 `qwen-audio-3.1-asr-flash-streaming` partial/final 原文识别（支持 `stash` 增量与 `heartbeat` 过滤）。
+- 后台 `SpeechSessionCoordinator` 协调器（脱离主线程）、弱网 WebSocket 超时/心跳看门狗、45 秒纯内存 `SampleRingBuffer` 阶梯退避 + `NWPathMonitor` 0ms 唤醒重连 ~4x 补发与边界去重（`1.3.0`）。
+- 面向课堂长难句的自适应 `SmartSegmenter` 软/硬上限自然边界切分与 1.5 秒微短引子合并（`1.3.1`）。
+- DeepSeek `deepseek-v4-flash` 低延迟 SSE 流式 partial 预翻译、单调 `revision` 淘汰、草稿提升、零跳动字幕渲染、执行期动态上下文、单句失败重试与停机优雅排空（`1.1.11` / `1.2.0`）。
+- 本地输入活动检测（语音频带能量比 + ZCR + 滑动最小统计量防低音量底噪自锁，支持手动监听阈值 `-75～-20 dBFS`），静音后停止云端 ASR，重新说话时带 800 ms 预滚自动恢复。
+- 原生 `SQLite3` WAL 增量持久化（`Sessions.sqlite`，兼容既有 `Sessions.json` 一次性只读导入）、跨课堂 FTS5/安全子串全文检索、已定稿字幕双击/点击校对编辑（`已校对` 标记与防覆盖门禁）及结构化 TXT / JSON / Markdown 双语导出（`1.3.2`）。
+- 完整字幕滚动查看、智能跟随、字号调整、句级时间戳显示开关、主窗口原生全屏、防止系统自动息屏，以及从一条或多条历史记录继续录制。
 - 始终置顶、不抢键盘焦点的悬浮字幕，支持原文、译文和双语模式。
-- Debug 与 Release 的配置、API Key 和课堂记录完全隔离。
+- 本地 API 用量与估算费用统计（内置 2026–2027 中国节假日日历），Debug 与 Release 的配置、API Key 和课堂记录完全隔离。
 
 当前不支持系统音频采集、Intel Mac、MiMo ASR、离线识别和云同步。详细限制见[已知限制](#已知限制)。
 
@@ -35,7 +36,7 @@ LectureCaption 是一款面向课堂和网课的 macOS 实时双语字幕应用�
 - Xcode Command Line Tools。
 - Git。
 
-项目没有第三方 Swift Package 依赖，也不需要后端服务或数据库。
+项目没有第三方 Swift Package 依赖，也不需要外部后端服务；本地历史记录直接使用 macOS 系统内置 `SQLite3`（WAL + FTS5）。
 
 ## 安装与部署
 
@@ -76,9 +77,9 @@ Workspace ID、API Key 和地域必须属于同一个百炼业务空间。应用
 2. 在工具栏的“API 配置 -> DeepSeek 翻译”中填写 API Key。
 3. 从未保存 DeepSeek Key 时，输入框留空即可只识别和保存原文。
 
-当前客户端直接请求 `https://api.deepseek.com/chat/completions`，模型固定为 `deepseek-v4-flash`。翻译请求只包含确认后的字幕、课程上下文和术语表，不包含音频。
+当前客户端直接请求 `https://api.deepseek.com/chat/completions`，模型固定为 `deepseek-v4-flash`（支持 SSE 流式 partial 预翻译与 final 权威译文）。翻译请求只包含字幕、课程上下文和术语表，不包含音频。
 
-保存过 DeepSeek Key 后，输入框留空表示继续使用本地已保存值，不会关闭翻译。当前版本没有应用内清除按钮；如需停用翻译，请退出应用，在对应的 `LocalCredentials.json` 中移除 `deepseek_api_key` 字段并保持文件为有效 JSON。
+“API 配置 -> DeepSeek 翻译”会显示非敏感的密钥状态（`已保存` / `未配置`，从不回显任何密文字符）。保存过 DeepSeek Key 后，输入框留空表示继续使用本地已保存值；如需切回仅显示原文，可直接点击“清除已保存 Key（仅显示原文）”按钮，安全移除 `LocalCredentials.json` 中的 `deepseek_api_key` 并保留阿里云 Key。
 
 ## 应用配置
 
@@ -89,11 +90,11 @@ Workspace ID、API Key 和地域必须属于同一个百炼业务空间。应用
 | 配置 | 说明 |
 |---|---|
 | 识别 | 当前仅支持阿里云实时 ASR。 |
-| 自动待机 | 可选择关闭、15 秒、30 秒或 60 秒；默认 30 秒。持续静音后停止云端任务，本地麦克风检测仍继续。 |
-| Workspace ID | 阿里云百炼业务空间 ID，必须与地域和 API Key 匹配。 |
-| 地域 | 支持北京和新加坡。 |
-| 阿里云 API Key | 必需。点击“开始”时保存到本机，输入框随后清空。 |
-| DeepSeek API Key | 可选。点击“开始”时保存到本机，输入框随后清空；之后留空仍会使用已保存值。 |
+| 自动待机 | 可选择关闭、15 秒、30 秒或 60 秒；默认 30 秒，修改后即时持久化。持续静音后停止云端任务，本地麦克风检测仍继续。 |
+| Workspace ID | 阿里云百炼业务空间 ID，修改后即时持久化，必须与地域和 API Key 匹配。 |
+| 地域 | 支持北京和新加坡，修改后即时持久化。 |
+| 阿里云 API Key | 必需。显示“已保存 / 未配置”状态；点击“开始”时保存到本机，输入框随后清空。 |
+| DeepSeek API Key | 可选。显示“已保存 / 未配置”状态；点击“开始”时保存到本机，输入框随后清空；可随时点击“清除已保存 Key（仅显示原文）”停用翻译。 |
 
 “课程配置”包含课堂上下文：
 
@@ -111,14 +112,13 @@ Workspace ID、API Key 和地域必须属于同一个百炼业务空间。应用
 2. 打开“课程配置”，按需填写课程名称、主题、语言和术语表。
 3. 点击工具栏“开始”。首次使用时在 macOS 权限弹窗中允许麦克风访问。
 4. 对默认系统麦克风说话。应用先进行本地输入检测，检测到声音后才建立阿里云 ASR 任务：
-   - 较浅文字是仍在变化的临时原文。
-   - 确认后的原文不再变化，并进入翻译和保存流程。
-   - 配置 DeepSeek 后，译文在确认原文之后异步出现。
+   - 较浅文字是仍在变化的临时原文；配置 DeepSeek 后，稳定约 220 ms 的临时原文会提前显示流式译文草稿（仅内存态，不入库），定稿一致时直接提升。
+   - 确认后的原文不再变化，并增量写入本地 `Sessions.sqlite`；单句翻译失败时会显示“翻译失败”及“重试”按钮。
 5. 使用“暂停”停止当前云端任务；点击“继续”后，本地检测恢复，并在检测到声音时重新连接。
 6. 使用主窗口的字号减小/增大按钮调整字幕大小。
 7. 启用“悬浮字幕”后，可拖动和调整浮窗尺寸。鼠标移入浮窗可调整字号、显示模式、背景不透明度或关闭浮窗。
-8. 点击“保存记录”可在会话进行中保存当前已确认字幕；点击“结束”会结束采集并保存已确认内容。
-9. 从工具栏的“本地课堂记录”查看或删除已保存课程。
+8. 点击“保存记录”可在会话进行中保存当前已确认字幕；点击“结束”会等待尾句识别与在途翻译优雅排空后保存已确认内容。
+9. 从工具栏的“本地课堂记录”可跨课堂全文搜索、跳转定位、双击或点击“校对”编辑已定稿字幕（带“已校对”标记），以及导出 TXT / JSON / Markdown 或删除记录。
 
 自动待机期间不会向阿里云发送音频。重新检测到声音时，应用会创建新任务并发送约 800 ms 的内存预滚音频，减少句首丢失。手动暂停不会被声音自动解除。
 
@@ -128,7 +128,7 @@ Workspace ID、API Key 和地域必须属于同一个百炼业务空间。应用
 
 在“API 配置”中向下滚动可查看“API 用量”，支持今天、最近 7 天、最近 30 天和全部。语音按实际成功发送的音频秒数统计，每 30 秒及任务结束更新；翻译使用成功响应的 Token 明细。跨本地日期的语音分桶保存，任务数去重。
 
-费用为独立的 CNY/USD 估算，价格快照核实于 2026-10-05；每条记录保留当时单价，更新应用不会重新定价旧记录。DeepSeek 旧模型名称按当前 Flash 价格，考虑 UTC 峰谷、周末和内置的 2026 中国节假日；未知模型或日历未覆盖的年份显示无法估算。最终费用以供应商账单为准，免费额度、优惠、税费、舍入和失败/取消请求费用不计入本地估算。[阿里云价格](https://help.aliyun.com/zh/model-studio/model-pricing)、[DeepSeek 价格](https://api-docs.deepseek.com/quick_start/pricing/)。
+费用为独立的 CNY/USD 估算，价格快照核实于 2026-12-05；每条记录保留当时单价，更新应用不会重新定价旧记录。DeepSeek 旧模型名称按当前 Flash 价格，考虑 UTC 峰谷、周末和内置的 2026–2027 中国节假日日历；未知模型或日历未覆盖的年份显示无法估算。最终费用以供应商账单为准，免费额度、优惠、税费、舍入和失败/取消请求费用不计入本地估算。[阿里云价格](https://help.aliyun.com/zh/model-studio/model-pricing)、[DeepSeek 价格](https://api-docs.deepseek.com/quick_start/pricing/)。
 
 统计仅从此版本的新请求开始，旧课堂不回填。用量写入错误单独显示在 API 配置中，不阻断字幕；异常退出可能损失最近 30 秒尚未提交的语音快照。无效 APIUsage.json 原样保留并报告完整路径，需手动检查后重启；不自动修复。
 
@@ -146,7 +146,8 @@ Release 数据目录：
 ```text
 ~/Library/Application Support/LectureCaption/
 ├── LocalCredentials.json
-├── Sessions.json
+├── Sessions.sqlite         # 主课堂记录库（WAL + FTS5，伴随 -wal/-shm）
+├── Sessions.json           # 旧版记录（存在时首次只读导入后原样保留）
 └── APIUsage.json
 ```
 
@@ -155,11 +156,12 @@ Debug 数据目录：
 ```text
 ~/Library/Application Support/LectureCaption-Debug/
 ├── LocalCredentials.json
-├── Sessions.json
+├── Sessions.sqlite         # 主课堂记录库（WAL + FTS5，伴随 -wal/-shm）
+├── Sessions.json           # 旧版记录（存在时首次只读导入后原样保留）
 └── APIUsage.json
 ```
 
-两套目录互不读取。如果 `Sessions.json` 格式无效，应用会报告文件完整路径，并保留原文件；不会自动迁移、重命名、隔离、删除或替换它。
+两套目录互不读取。首次检测到有效的既有 `Sessions.json` 时会显式只读导入至 `Sessions.sqlite` 并原样保留原文件；如果 `Sessions.json` 格式无效，应用会报告文件完整路径并保留原文件，不会自动迁移、重命名、隔离、删除或替换它。
 
 卸载 `LectureCaption.app` 不会自动删除上述目录。需要清除本地配置或记录时，请先退出应用，在 Finder 中使用“前往 -> 前往文件夹”打开对应目录，确认内容后手动处理。
 
@@ -297,7 +299,7 @@ shasum -a 256 Release/LectureCaption.zip Release/LectureCaption.dmg
 
 ### 有原文但没有译文
 
-确认已经配置有效的 DeepSeek API Key。当前版本只翻译 ASR 确认后的 final 原文，临时原文不会触发翻译；翻译失败不会中断原文识别。
+确认已经配置有效的 DeepSeek API Key（可在“API 配置 -> DeepSeek 翻译”查看是否显示“已保存”）。翻译失败不会中断原文识别，失败段落会在主界面显示“翻译失败”与单句“重试”按钮。
 
 ### 提示本地课堂记录文件格式无效
 
@@ -311,13 +313,9 @@ shasum -a 256 Release/LectureCaption.zip Release/LectureCaption.dmg
 
 - 仅支持默认麦克风输入；不采集浏览器、会议软件或播放器的系统音频。
 - 仅支持 Apple Silicon，未针对 Intel Mac 优化或发布。
-- MiMo ASR 已推迟到 MVP 后评估。
-- DeepSeek 当前只翻译 final 原文；partial 流式低延迟翻译是 `1.2.0` 计划的唯一 feature。
-- 支持 TXT/JSON 导出，但不支持 Markdown 导出或历史记录编辑。
-- 阿里云端点校验、本地敏感文件防护和 Release 隐私清理安排在 `1.1.1`～`1.1.3`，并优先于后续界面改进。
-- 当前开发分支已包含悬浮字幕下边界追踪、主界面智能跟随、动态开始/继续入口、课程与 API 配置分离及本地用量统计；默认 ASR 3.1 升级待验收。3.1 暂只统计音频时长，不套用 3.0 单价，费用显示无法估算。正式发布功能以对应 Release 为准。
-- 历史发布产物可能包含 LLVM coverage/profile 字符串或开发机绝对源码路径；静态检查未发现真实凭据，后续产物由 `1.1.3` 增加强制检查，旧 Release 不重写。
-- 在持续、低音量且稳定的输入下，本地活动检测可能误触发自动待机，详见 [Issue #53](https://github.com/aquilasky/stt/issues/53)。
+- MiMo ASR 已推迟到后续版本独立评估。
+- `qwen-audio-3.1-asr-flash-streaming` 暂按发送成功的音频统计时长，不套用 3.0 按秒单价，费用显示无法估算。
+- 历史发布产物可能包含 LLVM coverage/profile 字符串或开发机绝对源码路径；静态检查未发现真实凭据，后续产物由 `1.1.3` 起强制检查，旧 Release 不重写。
 - 应用未经过 Apple 公证，也没有自动更新机制。
 - 2 小时稳定性和完整睡眠/唤醒恢复仍需继续验证。
 
@@ -326,6 +324,7 @@ shasum -a 256 Release/LectureCaption.zip Release/LectureCaption.dmg
 - [1.1.0 开发计划](docs/DEVELOPMENT_PLAN_1.1.md)
 - [1.1.x 开发计划](docs/DEVELOPMENT_PLAN_1.1_X.md)
 - [1.2.0 开发计划](docs/DEVELOPMENT_PLAN_1.2.md)
+- [1.1.9 ～ 1.3.2 缺陷修复与架构演进计划](docs/DEVELOPMENT_PLAN_FIX_AND_EVOLUTION.md)
 - [MVP 架构与实现说明](docs/MVP_DEVELOPMENT.md)
 - [版本控制与 Pull Request 规范](docs/VERSION_CONTROL.md)
 - [手工测试清单](docs/MANUAL_TEST_CHECKLIST.md)

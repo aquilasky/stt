@@ -1,8 +1,8 @@
 # LectureCaption 1.2.0 开发计划
 
-> 文档状态：Planned
-> 最后更新：2026-08-21
-> 基线版本：1.1.8
+> 文档状态：Completed（PR [#103](https://github.com/aquilasky/stt/pull/103)，Closes [#91](https://github.com/aquilasky/stt/issues/91)）
+> 最后更新：2026-12-05
+> 基线版本：1.1.13
 > 目标版本：1.2.0
 > 目标平台：macOS 14+ / Apple Silicon
 
