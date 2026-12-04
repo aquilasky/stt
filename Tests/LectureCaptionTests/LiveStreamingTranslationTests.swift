@@ -714,17 +714,18 @@ struct LiveStreamingTranslationTests {
             #expect(appState.phase == .completed)
             #expect(appState.liveTranslationDrafts.isEmpty)
 
-            // Verify Sessions.json contains ONLY authoritative completed finals (never partial drafts).
-            let sessionsURL = storageDir.appendingPathComponent("Sessions.json")
-            let saved = try #require(LocalSessionHistoryStore(fileURL: sessionsURL).load().first)
+            // Verify Sessions.sqlite contains ONLY authoritative completed finals (never partial drafts).
+            let sessionsURL = storageDir.appendingPathComponent("Sessions.sqlite")
+            #expect(FileManager.default.fileExists(atPath: sessionsURL.path))
+            let store = LocalSessionHistoryStore(fileURL: sessionsURL)
+            let saved = try #require(store.load().first)
             #expect(saved.segments.count == 2)
             #expect(saved.segments.map(\.translatedText) == [
                 "流式翻译降低了阅读延迟。",
                 "防跳动渲染让字幕保持稳定。"
             ])
             #expect(saved.segments.allSatisfy { $0.state == .completed })
-            let rawJSON = try String(contentsOf: sessionsURL, encoding: .utf8)
-            #expect(!rawJSON.contains("防跳动渲染草稿"))
+            #expect(try store.search(query: "防跳动渲染草稿").isEmpty)
 
             // Verify usage persisted for actual completed requests.
             await appState.apiUsageStore.flush()

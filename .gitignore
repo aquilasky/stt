@@ -32,6 +32,9 @@ Config/LocalCredentials.json
 # Local runtime data
 Release/
 Sessions.json
+Sessions.sqlite
+Sessions.sqlite-wal
+Sessions.sqlite-shm
 APIUsage.json
 *.log
 *.pcm

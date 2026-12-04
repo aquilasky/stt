@@ -38,66 +38,106 @@ struct LocalSessionHistoryStore: Sendable {
     static let `default` = LocalSessionHistoryStore()
     #endif
 
-    private let fileURL: URL
+    let databaseURL: URL
+    let legacyJSONURL: URL
+    private let sqliteStore: SQLiteSessionStore
 
     init(fileURL: URL? = nil) {
+        let resolvedDatabaseURL: URL
+        let resolvedLegacyJSONURL: URL
         if let fileURL {
-            self.fileURL = fileURL
-            return
+            if fileURL.pathExtension.lowercased() == "json" {
+                resolvedLegacyJSONURL = fileURL
+                resolvedDatabaseURL = fileURL
+                    .deletingPathExtension()
+                    .appendingPathExtension("sqlite")
+            } else {
+                resolvedDatabaseURL = fileURL
+                resolvedLegacyJSONURL = fileURL
+                    .deletingLastPathComponent()
+                    .appendingPathComponent("Sessions.json", isDirectory: false)
+            }
+        } else {
+            let directory = ApplicationStorage.applicationSupportDirectory()
+            resolvedDatabaseURL = directory.appendingPathComponent("Sessions.sqlite", isDirectory: false)
+            resolvedLegacyJSONURL = directory.appendingPathComponent("Sessions.json", isDirectory: false)
         }
-        self.fileURL = ApplicationStorage.applicationSupportDirectory()
-            .appendingPathComponent("Sessions.json", isDirectory: false)
+        databaseURL = resolvedDatabaseURL
+        legacyJSONURL = resolvedLegacyJSONURL
+        sqliteStore = SQLiteSessionStore(databaseURL: resolvedDatabaseURL)
     }
 
     func load() throws -> [SavedLectureSession] {
-        guard FileManager.default.fileExists(atPath: fileURL.path) else { return [] }
-        let data = try Data(contentsOf: fileURL)
-        do {
-            return try decoder.decode([SavedLectureSession].self, from: data)
-                .sorted { $0.startedAt > $1.startedAt }
-        } catch {
-            throw LocalSessionHistoryStoreError.invalidFile(path: fileURL.path)
-        }
+        try ensureLegacyJSONImportedIfNeeded()
+        return try sqliteStore.loadAllSessions()
+    }
+
+    func loadSession(id: UUID) throws -> SavedLectureSession? {
+        try ensureLegacyJSONImportedIfNeeded()
+        return try sqliteStore.loadSession(id: id)
     }
 
     func save(
         _ record: SavedLectureSession,
         markingMergedSourceIDs sourceIDs: Set<UUID> = []
     ) throws -> [SavedLectureSession] {
-        var records = try load()
-        if !sourceIDs.isEmpty {
-            for index in records.indices where sourceIDs.contains(records[index].id) {
-                records[index].mergedIntoStartedAt = record.startedAt
-            }
-        }
-        records.removeAll { $0.id == record.id }
-        records.append(record)
-        records.sort { $0.startedAt > $1.startedAt }
-        try write(records)
-        return records
+        try ensureLegacyJSONImportedIfNeeded()
+        try sqliteStore.saveSession(record, markingMergedSourceIDs: sourceIDs)
+        return try sqliteStore.loadAllSessions()
+    }
+
+    func upsertSegment(
+        _ segment: CaptionSegment,
+        in session: LectureSession,
+        markingMergedSourceIDs sourceIDs: Set<UUID> = []
+    ) throws {
+        try ensureLegacyJSONImportedIfNeeded()
+        try sqliteStore.upsertSegment(segment, in: session, markingMergedSourceIDs: sourceIDs)
+    }
+
+    func updateSegmentEdit(
+        sessionID: UUID,
+        segmentID: UUID,
+        sourceText: String,
+        translatedText: String?
+    ) throws -> CaptionSegment? {
+        try ensureLegacyJSONImportedIfNeeded()
+        return try sqliteStore.updateSegmentEdit(
+            sessionID: sessionID,
+            segmentID: segmentID,
+            sourceText: sourceText,
+            translatedText: translatedText
+        )
     }
 
     func remove(id: UUID) throws -> [SavedLectureSession] {
-        var records = try load()
-        records.removeAll { $0.id == id }
-        try write(records)
-        return records
+        try ensureLegacyJSONImportedIfNeeded()
+        try sqliteStore.removeSession(id: id)
+        return try sqliteStore.loadAllSessions()
     }
 
-    private func write(_ records: [SavedLectureSession]) throws {
-        try FileManager.default.createDirectory(
-            at: fileURL.deletingLastPathComponent(),
-            withIntermediateDirectories: true
-        )
-        let data = try encoder.encode(records)
-        try data.write(to: fileURL, options: .atomic)
+    func search(query: String, limit: Int = 100) throws -> [SessionSearchHit] {
+        try ensureLegacyJSONImportedIfNeeded()
+        return try sqliteStore.search(query: query, limit: limit)
     }
 
-    private var encoder: JSONEncoder {
-        let encoder = JSONEncoder()
-        encoder.dateEncodingStrategy = .iso8601
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        return encoder
+    func journalMode() throws -> String {
+        try sqliteStore.journalMode()
+    }
+
+    private func ensureLegacyJSONImportedIfNeeded() throws {
+        guard FileManager.default.fileExists(atPath: legacyJSONURL.path) else { return }
+        if try sqliteStore.hasCompletedLegacyJSONImport() {
+            return
+        }
+        let data = try Data(contentsOf: legacyJSONURL)
+        let legacyRecords: [SavedLectureSession]
+        do {
+            legacyRecords = try decoder.decode([SavedLectureSession].self, from: data)
+        } catch {
+            throw LocalSessionHistoryStoreError.invalidFile(path: legacyJSONURL.path)
+        }
+        try sqliteStore.importLegacySessionsIfNeeded(legacyRecords)
     }
 
     private var decoder: JSONDecoder {
@@ -117,12 +157,22 @@ actor LocalSessionHistoryWriter {
         let record: SavedLectureSession
         let revision: Int
         let mergedSourceIDs: Set<UUID>
+        let order: Int
+    }
+
+    private struct PendingSegmentSave: Sendable {
+        let session: LectureSession
+        let segment: CaptionSegment
+        let mergedSourceIDs: Set<UUID>
+        let order: Int
     }
 
     private let store: LocalSessionHistoryStore
     private let eventChannel = LocalSessionHistoryWriteEventChannel()
     private var pendingSaves: [UUID: PendingSave] = [:]
+    private var pendingSegments: [UUID: PendingSegmentSave] = [:]
     private var latestRevisionByID: [UUID: Int] = [:]
+    private var submissionOrder = 0
     private var worker: Task<Void, Never>?
 
     init(store: LocalSessionHistoryStore) {
@@ -140,21 +190,35 @@ actor LocalSessionHistoryWriter {
     ) {
         guard revision >= latestRevisionByID[record.id, default: 0] else { return }
         latestRevisionByID[record.id] = revision
+        submissionOrder += 1
         pendingSaves[record.id] = PendingSave(
             record: record,
             revision: revision,
-            mergedSourceIDs: sourceIDs
+            mergedSourceIDs: sourceIDs,
+            order: submissionOrder
         )
-        guard worker == nil else { return }
+        scheduleWorkerIfNeeded()
+    }
 
-        worker = Task { [weak self] in
-            await self?.writePendingSavesAfterDelay()
-        }
+    func submitSegment(
+        _ segment: CaptionSegment,
+        in session: LectureSession,
+        markingMergedSourceIDs sourceIDs: Set<UUID> = []
+    ) {
+        submissionOrder += 1
+        pendingSegments[segment.id] = PendingSegmentSave(
+            session: session,
+            segment: segment,
+            mergedSourceIDs: sourceIDs,
+            order: submissionOrder
+        )
+        scheduleWorkerIfNeeded()
     }
 
     func remove(id: UUID) throws {
         pendingSaves[id] = nil
         latestRevisionByID[id] = nil
+        pendingSegments = pendingSegments.filter { $0.value.session.id != id }
         _ = try store.remove(id: id)
     }
 
@@ -164,18 +228,51 @@ actor LocalSessionHistoryWriter {
         try writePendingSaves()
     }
 
+    private func scheduleWorkerIfNeeded() {
+        guard worker == nil else { return }
+        worker = Task { [weak self] in
+            await self?.writePendingSavesAfterDelay()
+        }
+    }
+
     private func writePendingSaves() throws {
-        let saves = pendingSaves.values.sorted { $0.revision < $1.revision }
+        let segmentSaves = pendingSegments.values.sorted { $0.order < $1.order }
+        let saves = pendingSaves.values.sorted { $0.order < $1.order }
+        pendingSegments.removeAll(keepingCapacity: true)
         pendingSaves.removeAll(keepingCapacity: true)
         worker = nil
 
+        var latestFullSaveOrderBySession: [UUID: Int] = [:]
+        var savedSnapshot: [SavedLectureSession]?
         for pendingSave in saves {
             guard pendingSave.revision == latestRevisionByID[pendingSave.record.id] else { continue }
-            let records = try store.save(
+            latestFullSaveOrderBySession[pendingSave.record.id] = pendingSave.order
+            savedSnapshot = try store.save(
                 pendingSave.record,
                 markingMergedSourceIDs: pendingSave.mergedSourceIDs
             )
-            eventChannel.yield(.saved(records))
+        }
+
+        var appliedIncrementalAfterFullSave = false
+        for pendingSegment in segmentSaves {
+            if let fullOrder = latestFullSaveOrderBySession[pendingSegment.session.id],
+               pendingSegment.order < fullOrder {
+                continue
+            }
+            try store.upsertSegment(
+                pendingSegment.segment,
+                in: pendingSegment.session,
+                markingMergedSourceIDs: pendingSegment.mergedSourceIDs
+            )
+            if savedSnapshot != nil {
+                appliedIncrementalAfterFullSave = true
+            }
+        }
+
+        if appliedIncrementalAfterFullSave {
+            eventChannel.yield(.saved(try store.load()))
+        } else if let savedSnapshot {
+            eventChannel.yield(.saved(savedSnapshot))
         }
     }
 

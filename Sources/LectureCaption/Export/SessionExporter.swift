@@ -4,6 +4,7 @@ import UniformTypeIdentifiers
 
 enum SavedSessionExportFormat: String, CaseIterable, Identifiable {
     case text
+    case markdown
     case json
 
     var id: Self { self }
@@ -11,6 +12,7 @@ enum SavedSessionExportFormat: String, CaseIterable, Identifiable {
     var title: String {
         switch self {
         case .text: "TXT"
+        case .markdown: "Markdown"
         case .json: "JSON"
         }
     }
@@ -18,13 +20,16 @@ enum SavedSessionExportFormat: String, CaseIterable, Identifiable {
     var contentType: UTType {
         switch self {
         case .text: .plainText
+        case .markdown: Self.markdownContentType
         case .json: .json
         }
     }
+
+    static let markdownContentType: UTType = UTType(filenameExtension: "md") ?? .plainText
 }
 
 struct SessionExportDocument: FileDocument {
-    static let readableContentTypes: [UTType] = [.plainText, .json]
+    static let readableContentTypes: [UTType] = [.plainText, SavedSessionExportFormat.markdownContentType, .json]
 
     let data: Data
 
@@ -54,6 +59,8 @@ enum SavedSessionExporter {
         switch format {
         case .text:
             data = Data(text(for: record, includesTimestamps: includesTimestamps).utf8)
+        case .markdown:
+            data = Data(markdown(for: record, includesTimestamps: includesTimestamps).utf8)
         case .json:
             data = try jsonData(for: record, includesTimestamps: includesTimestamps)
         }
@@ -90,6 +97,50 @@ enum SavedSessionExporter {
             lines.append("")
         }
         return lines.joined(separator: "\n")
+    }
+
+    static func markdown(for record: SavedLectureSession, includesTimestamps: Bool) -> String {
+        let course = record.session.context.courseName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? "未填写课程名称"
+            : record.session.context.courseName
+        let topic = record.session.context.topic.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? "未填写主题"
+            : record.session.context.topic
+
+        var lines = [
+            "# \(course)",
+            "",
+            "- 主题：\(topic)"
+        ]
+        if includesTimestamps {
+            lines.append("- 开始时间：\(LocalSessionRecordName.string(for: record))")
+        }
+        lines.append("")
+
+        for (index, segment) in record.segments.sorted(by: { $0.sequence < $1.sequence }).enumerated() {
+            let timestampPrefix = includesTimestamps
+                ? "[\(elapsedTimestamp(segment.startedAt))] "
+                : ""
+            lines.append("### \(timestampPrefix)\(index + 1)")
+            lines.append("")
+            lines.append(segment.sourceText)
+            if let translatedText = segment.translatedText, !translatedText.isEmpty {
+                lines.append("")
+                let quotedLines = translatedText
+                    .components(separatedBy: .newlines)
+                    .map { "> \($0)" }
+                lines.append(contentsOf: quotedLines)
+            }
+            lines.append("")
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    private static func elapsedTimestamp(_ offset: TimeInterval) -> String {
+        let totalSeconds = max(0, Int(offset.rounded(.down)))
+        let minutes = totalSeconds / 60
+        let seconds = totalSeconds % 60
+        return String(format: "%02d:%02d", minutes, seconds)
     }
 
     static func jsonData(for record: SavedLectureSession, includesTimestamps: Bool) throws -> Data {
