@@ -60,7 +60,45 @@ private let usageTokens = DeepSeekTokenUsage(promptTokens: 1000, cacheHitTokens:
     #expect(UsagePriceSnapshot.isDeepSeekPeak(at: usageDate("2026-08-21T10:00:00Z")) == false)
     #expect(UsagePriceSnapshot.isDeepSeekPeak(at: usageDate("2026-08-22T02:00:00Z")) == false)
     #expect(UsagePriceSnapshot.isDeepSeekPeak(at: usageDate("2026-10-05T02:00:00Z")) == false)
-    #expect(UsagePriceSnapshot.isDeepSeekPeak(at: usageDate("2027-01-01T02:00:00Z")) == nil)
+    #expect(UsagePriceSnapshot.isDeepSeekPeak(at: usageDate("2027-01-01T02:00:00Z")) == false)
+    #expect(UsagePriceSnapshot.isDeepSeekPeak(at: usageDate("2028-01-01T02:00:00Z")) == nil)
+}
+
+@Test func usagePriceCrosses2026To2027BoundaryWithOfficialChinaHolidays() {
+    #expect(UsagePriceSnapshot.isDeepSeekPeak(at: usageDate("2026-12-31T02:00:00Z")) == true)
+    #expect(UsagePriceSnapshot.isDeepSeekPeak(at: usageDate("2026-12-31T16:00:00Z")) == false)
+    #expect(UsagePriceSnapshot.isDeepSeekPeak(at: usageDate("2027-01-01T02:00:00Z")) == false)
+    #expect(UsagePriceSnapshot.isDeepSeekPeak(at: usageDate("2027-01-03T02:00:00Z")) == false)
+    #expect(UsagePriceSnapshot.isDeepSeekPeak(at: usageDate("2027-01-04T02:00:00Z")) == true)
+    #expect(UsagePriceSnapshot.isDeepSeekPeak(at: usageDate("2027-01-04T05:00:00Z")) == false)
+    #expect(UsagePriceSnapshot.isDeepSeekPeak(at: usageDate("2027-01-05T07:00:00Z")) == true)
+    #expect(UsagePriceSnapshot.isDeepSeekPeak(at: usageDate("2027-02-05T02:00:00Z")) == false)
+    #expect(UsagePriceSnapshot.isDeepSeekPeak(at: usageDate("2027-02-12T02:00:00Z")) == false)
+    #expect(UsagePriceSnapshot.isDeepSeekPeak(at: usageDate("2027-04-05T02:00:00Z")) == false)
+    #expect(UsagePriceSnapshot.isDeepSeekPeak(at: usageDate("2027-05-03T02:00:00Z")) == false)
+    #expect(UsagePriceSnapshot.isDeepSeekPeak(at: usageDate("2027-06-09T02:00:00Z")) == false)
+    #expect(UsagePriceSnapshot.isDeepSeekPeak(at: usageDate("2027-09-15T02:00:00Z")) == false)
+    #expect(UsagePriceSnapshot.isDeepSeekPeak(at: usageDate("2027-10-04T02:00:00Z")) == false)
+    #expect(UsagePriceSnapshot.isDeepSeekPeak(at: usageDate("2027-12-31T02:00:00Z")) == true)
+    #expect(UsagePriceSnapshot.isDeepSeekPeak(at: usageDate("2027-12-31T16:00:00Z")) == nil)
+    #expect(UsagePriceSnapshot.isDeepSeekPeak(at: usageDate("2028-01-01T02:00:00Z")) == nil)
+
+    let peak2027 = APIUsageRecord.translation(
+        TranslationUsage(tokens: usageTokens, model: "deepseek-flash", completedAt: usageDate("2027-01-04T02:00:00Z")),
+        sessionID: nil, timeZone: usageUTC
+    )
+    let holiday2027 = APIUsageRecord.translation(
+        TranslationUsage(tokens: usageTokens, model: "deepseek-flash", completedAt: usageDate("2027-01-01T02:00:00Z")),
+        sessionID: nil, timeZone: usageUTC
+    )
+    let uncovered2028 = APIUsageRecord.translation(
+        TranslationUsage(tokens: usageTokens, model: "deepseek-flash", completedAt: usageDate("2028-01-01T02:00:00Z")),
+        sessionID: nil, timeZone: usageUTC
+    )
+    #expect(peak2027.estimatedCost == Decimal(string: "0.0002436"))
+    #expect(holiday2027.estimatedCost == Decimal(string: "0.0001218"))
+    #expect(uncovered2028.price == nil)
+    #expect(uncovered2028.estimatedCost == nil)
 }
 
 @Test func usagePricesAndSummaryKeepCurrenciesSeparate() {

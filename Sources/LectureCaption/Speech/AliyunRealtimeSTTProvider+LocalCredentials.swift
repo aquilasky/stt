@@ -1,8 +1,12 @@
 import Foundation
 
 extension AliyunRealtimeSTTProvider {
-    static func keychainBacked(settings: AliyunRealtimeSettings, usageStore: APIUsageStore? = nil,
-                              sessionID: UUID? = nil) -> AliyunRealtimeSTTProvider {
+    static func localCredentialsBacked(
+        settings: AliyunRealtimeSettings,
+        usageStore: APIUsageStore? = nil,
+        sessionID: UUID? = nil,
+        store: LocalCredentialsStore = .default
+    ) -> AliyunRealtimeSTTProvider {
         #if DEBUG
         if let fixture = DebugFixtureHarness.makeAliyunProvider(
             settings: settings,
@@ -13,7 +17,7 @@ extension AliyunRealtimeSTTProvider {
         }
         #endif
         return AliyunRealtimeSTTProvider(settings: settings, apiKeyLoader: {
-            try LocalCredentialsStore.default.loadDashScopeAPIKey()
+            try store.loadDashScopeAPIKey()
         }, usageStore: usageStore, sessionID: sessionID)
     }
 }

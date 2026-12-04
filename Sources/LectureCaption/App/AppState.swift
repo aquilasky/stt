@@ -10,11 +10,29 @@ final class AppState {
     var courseName = ""
     var topic = ""
     var glossary: [GlossaryEntry] = []
-    var aliyunWorkspaceID: String
-    var aliyunRegion: AliyunRealtimeSettings.Region
+    var aliyunWorkspaceID: String {
+        didSet {
+            listeningPreferences.set(
+                aliyunWorkspaceID.trimmingCharacters(in: .whitespacesAndNewlines),
+                forKey: Self.aliyunWorkspaceIDKey
+            )
+        }
+    }
+    var aliyunRegion: AliyunRealtimeSettings.Region {
+        didSet {
+            listeningPreferences.set(aliyunRegion.rawValue, forKey: Self.aliyunRegionKey)
+        }
+    }
     var aliyunAPIKey = ""
     var deepSeekAPIKey = ""
-    var autoPauseInterval: TimeInterval? = 30
+    var hasSavedDashScopeAPIKey = false
+    var hasSavedDeepSeekAPIKey = false
+    var autoPauseInterval: TimeInterval? {
+        didSet {
+            let stored = autoPauseInterval.flatMap { $0 > 0 ? $0 : nil } ?? 0
+            listeningPreferences.set(stored, forKey: Self.autoPauseIntervalKey)
+        }
+    }
     var usesManualListeningThreshold: Bool {
         didSet { updateListeningThreshold() }
     }
@@ -22,6 +40,7 @@ final class AppState {
         didSet { updateListeningThreshold() }
     }
     @ObservationIgnored private let listeningPreferences: UserDefaults
+    @ObservationIgnored private let credentialsStore: LocalCredentialsStore
     var phase: SessionPhase = .idle
     private(set) var isStoppingSession = false
     var isInputActive = false
@@ -92,22 +111,32 @@ final class AppState {
         sessionHistoryStore: LocalSessionHistoryStore = .default,
         apiUsageStore: APIUsageStore = APIUsageStore(),
         listeningPreferences: UserDefaults = AppState.defaultListeningPreferences,
+        credentialsStore: LocalCredentialsStore = .default,
         translationProvider: (any TranslationProvider)? = nil,
         stopASRDrainTimeout: Duration = .milliseconds(2_500),
         stopTranslationDrainTimeout: Duration = .seconds(4)
     ) {
-        #if DEBUG
-        let workspaceDefaults = DebugFixtureHarness.isolatedDefaults ?? .standard
-        aliyunWorkspaceID = workspaceDefaults.string(forKey: "aliyun-workspace-id") ?? DebugFixtureHarness.defaultWorkspaceID
-        aliyunRegion = workspaceDefaults.string(forKey: "aliyun-region").flatMap(AliyunRealtimeSettings.Region.init(rawValue:)) ?? .singapore
-        #else
-        aliyunWorkspaceID = UserDefaults.standard.string(forKey: "aliyun-workspace-id") ?? ""
-        aliyunRegion = UserDefaults.standard.string(forKey: "aliyun-region").flatMap(AliyunRealtimeSettings.Region.init(rawValue:)) ?? .singapore
-        #endif
         self.listeningPreferences = listeningPreferences
+        self.credentialsStore = credentialsStore
         self.translationProviderOverride = translationProvider
         self.stopASRDrainTimeout = stopASRDrainTimeout
         self.stopTranslationDrainTimeout = stopTranslationDrainTimeout
+        #if DEBUG
+        aliyunWorkspaceID = listeningPreferences.string(forKey: Self.aliyunWorkspaceIDKey) ?? DebugFixtureHarness.defaultWorkspaceID
+        #else
+        aliyunWorkspaceID = listeningPreferences.string(forKey: Self.aliyunWorkspaceIDKey) ?? ""
+        #endif
+        if let rawRegion = listeningPreferences.string(forKey: Self.aliyunRegionKey),
+           let region = AliyunRealtimeSettings.Region(rawValue: rawRegion) {
+            aliyunRegion = region
+        } else {
+            aliyunRegion = .singapore
+        }
+        if let storedAutoPause = listeningPreferences.object(forKey: Self.autoPauseIntervalKey) as? Double {
+            autoPauseInterval = storedAutoPause > 0 ? storedAutoPause : nil
+        } else {
+            autoPauseInterval = 30
+        }
         usesManualListeningThreshold = listeningPreferences.bool(forKey: "manual-listening-threshold-enabled")
         listeningThresholdDBFS = listeningPreferences.object(forKey: "listening-threshold-dbfs") as? Double ?? -45
         self.apiUsageStore = apiUsageStore
@@ -118,6 +147,7 @@ final class AppState {
         } catch {
             captureError = "无法读取本地课堂记录。\n\(error.localizedDescription)"
         }
+        refreshSavedCredentialsStatus()
         startSessionHistoryEventHandling()
         let events = apiUsageStore.events
         apiUsageEventsTask = Task { [weak self] in
@@ -140,6 +170,33 @@ final class AppState {
         listeningPreferences.set(usesManualListeningThreshold, forKey: "manual-listening-threshold-enabled")
         listeningPreferences.set(listeningThresholdDBFS, forKey: "listening-threshold-dbfs")
         audioCaptureController.setManualThreshold(usesManualListeningThreshold ? Float(listeningThresholdDBFS) : nil)
+    }
+
+    var canClearDeepSeekAPIKey: Bool {
+        hasSavedDeepSeekAPIKey || !deepSeekAPIKey.isEmpty
+    }
+
+    func clearSavedDeepSeekAPIKey() {
+        deepSeekAPIKey = ""
+        do {
+            try credentialsStore.clearDeepSeekAPIKey()
+            hasSavedDeepSeekAPIKey = false
+        } catch {
+            captureError = "无法清除 DeepSeek API Key。\n\(error.localizedDescription)"
+        }
+    }
+
+    private func refreshSavedCredentialsStatus() {
+        do {
+            hasSavedDashScopeAPIKey = try credentialsStore.loadDashScopeAPIKey()?.isEmpty == false
+            hasSavedDeepSeekAPIKey = try credentialsStore.loadDeepSeekAPIKey()?.isEmpty == false
+        } catch {
+            hasSavedDashScopeAPIKey = false
+            hasSavedDeepSeekAPIKey = false
+            if captureError == nil {
+                captureError = "无法读取本机 API 配置文件。\n\(error.localizedDescription)"
+            }
+        }
     }
 
     var canPause: Bool {
@@ -214,19 +271,23 @@ final class AppState {
     func startSession() async {
         guard canStart else { return }
 
-        if !aliyunAPIKey.isEmpty {
+        let trimmedAliyunKey = aliyunAPIKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedAliyunKey.isEmpty {
             do {
-                try LocalCredentialsStore.default.saveDashScopeAPIKey(aliyunAPIKey)
+                try credentialsStore.saveDashScopeAPIKey(trimmedAliyunKey)
                 aliyunAPIKey = ""
+                hasSavedDashScopeAPIKey = true
             } catch {
                 captureError = "无法保存阿里云 API Key。\n\(error.localizedDescription)"
                 return
             }
         }
-        if !deepSeekAPIKey.isEmpty {
+        let trimmedDeepSeekKey = deepSeekAPIKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedDeepSeekKey.isEmpty {
             do {
-                try LocalCredentialsStore.default.saveDeepSeekAPIKey(deepSeekAPIKey)
+                try credentialsStore.saveDeepSeekAPIKey(trimmedDeepSeekKey)
                 deepSeekAPIKey = ""
+                hasSavedDeepSeekAPIKey = true
             } catch {
                 captureError = "无法保存 DeepSeek API Key。\n\(error.localizedDescription)"
                 return
@@ -453,18 +514,12 @@ final class AppState {
             phase = .monitoringLocal
             return
         }
-        #if DEBUG
-        let workspaceDefaults = DebugFixtureHarness.isolatedDefaults ?? .standard
-        workspaceDefaults.set(workspaceID, forKey: "aliyun-workspace-id")
-        workspaceDefaults.set(aliyunRegion.rawValue, forKey: "aliyun-region")
-        #else
-        UserDefaults.standard.set(workspaceID, forKey: "aliyun-workspace-id")
-        UserDefaults.standard.set(aliyunRegion.rawValue, forKey: "aliyun-region")
-        #endif
+        listeningPreferences.set(workspaceID, forKey: Self.aliyunWorkspaceIDKey)
+        listeningPreferences.set(aliyunRegion.rawValue, forKey: Self.aliyunRegionKey)
 
-        let provider = AliyunRealtimeSTTProvider.keychainBacked(
+        let provider = AliyunRealtimeSTTProvider.localCredentialsBacked(
             settings: AliyunRealtimeSettings(workspaceID: workspaceID, region: aliyunRegion),
-            usageStore: apiUsageStore, sessionID: activeSession?.id
+            usageStore: apiUsageStore, sessionID: activeSession?.id, store: credentialsStore
         )
         self.provider = provider
         transcriptStabilizer.beginProviderTask()
@@ -878,6 +933,9 @@ final class AppState {
         captureError = "无法删除本地课堂记录。\n\(error.localizedDescription)"
     }
 
+    private static let aliyunWorkspaceIDKey = "aliyun-workspace-id"
+    private static let aliyunRegionKey = "aliyun-region"
+    private static let autoPauseIntervalKey = "auto-pause-interval"
     private static let minimumCaptionFontSize: CGFloat = 14
     private static let maximumCaptionFontSize: CGFloat = 30
     private static let captionFontSizeStep: CGFloat = 2
@@ -920,7 +978,7 @@ final class AppState {
     }
 
     private func makeTranslationQueue(generation: Int) -> TranslationQueue {
-        let provider = translationProviderOverride ?? DeepSeekTranslationProvider.localCredentialsBacked()
+        let provider = translationProviderOverride ?? DeepSeekTranslationProvider.localCredentialsBacked(store: credentialsStore)
         return TranslationQueue(
             provider: provider,
             usageStore: apiUsageStore,
@@ -1010,7 +1068,7 @@ final class AppState {
         #endif
         let enteredKey = deepSeekAPIKey.trimmingCharacters(in: .whitespacesAndNewlines)
         if !enteredKey.isEmpty { return false }
-        return (try? LocalCredentialsStore.default.loadDeepSeekAPIKey())?.isEmpty != false
+        return (try? credentialsStore.loadDeepSeekAPIKey())?.isEmpty != false
     }
 
     private func applyTranslationEvent(_ event: TranslationQueueEvent) {

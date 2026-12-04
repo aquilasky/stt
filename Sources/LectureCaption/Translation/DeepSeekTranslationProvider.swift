@@ -195,7 +195,8 @@ private extension DeepSeekTranslationError {
 
 extension DeepSeekTranslationProvider {
     static func localCredentialsBacked(
-        settings: DeepSeekTranslationSettings = .init()
+        settings: DeepSeekTranslationSettings = .init(),
+        store: LocalCredentialsStore = .default
     ) -> DeepSeekTranslationProvider {
         #if DEBUG
         if let fixture = DebugFixtureHarness.makeDeepSeekProvider(settings: settings) {
@@ -203,7 +204,7 @@ extension DeepSeekTranslationProvider {
         }
         #endif
         return DeepSeekTranslationProvider(settings: settings, apiKeyLoader: {
-            try LocalCredentialsStore.default.loadDeepSeekAPIKey()
+            try store.loadDeepSeekAPIKey()
         })
     }
 }
