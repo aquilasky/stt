@@ -24,13 +24,33 @@ struct TranslationRequest: Sendable {
     }
 }
 
-struct TranslationContextSegment: Sendable {
+struct TranslationContextSegment: Sendable, Equatable {
     let sourceText: String
     let translatedText: String?
 }
 
+struct LiveTranslationDraft: Equatable, Sendable {
+    let text: String
+    let sourceText: String
+    let isAwaitingFirstToken: Bool
+    let revision: Int
+}
+
 protocol TranslationProvider: Sendable {
     func translate(_ request: TranslationRequest) async throws -> TranslationResult
+    func streamTranslate(
+        _ request: TranslationRequest,
+        onPartialText: @escaping @Sendable (String) async -> Void
+    ) async throws -> TranslationResult
+}
+
+extension TranslationProvider {
+    func streamTranslate(
+        _ request: TranslationRequest,
+        onPartialText: @escaping @Sendable (String) async -> Void
+    ) async throws -> TranslationResult {
+        try await translate(request)
+    }
 }
 
 struct TranslationResult: Sendable {

@@ -7,6 +7,7 @@ struct CaptionPreviewView: View {
     let sessionStartedAt: Date?
     let showsTimestamps: Bool
     var followsLiveCaptions = true
+    var liveDrafts: [UUID: LiveTranslationDraft] = [:]
     var onRetryTranslation: ((UUID) -> Void)? = nil
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var followState = CaptionFollowState()
@@ -43,6 +44,7 @@ struct CaptionPreviewView: View {
                                                 focusedIndex: focusedIndex,
                                                 isProvisional: segment.state == .provisional
                                             ),
+                                            liveDraft: followsLiveCaptions ? liveDrafts[segment.id] : nil,
                                             onRetryTranslation: effectiveRetryTranslation
                                         )
                                         .id(segment.id)
@@ -231,14 +233,85 @@ final class CaptionLiveScrollView: NSView {
     }
 }
 
+struct CaptionHeightLockState: Equatable, Sendable {
+    private(set) var maxReachedHeight: CGFloat = 0
+
+    static func isLocked(segment: CaptionSegment, liveDraft: LiveTranslationDraft?) -> Bool {
+        if segment.translatedText != nil {
+            return false
+        }
+        switch segment.state {
+        case .provisional:
+            return liveDraft != nil
+        case .translating:
+            return true
+        case .committed, .completed, .translationFailed:
+            return false
+        }
+    }
+
+    mutating func update(measuredHeight: CGFloat, isLocked: Bool) {
+        guard isLocked else {
+            maxReachedHeight = 0
+            return
+        }
+        if measuredHeight > maxReachedHeight {
+            maxReachedHeight = measuredHeight
+        }
+    }
+
+    mutating func resetIfUnlocked(isLocked: Bool) {
+        if !isLocked {
+            maxReachedHeight = 0
+        }
+    }
+}
+
+struct BreathingTranslationPlaceholder: View {
+    let fontSize: CGFloat
+    let alignment: Alignment
+    let color: Color
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var isDimmed = false
+
+    private var lineHeight: CGFloat {
+        ceil(fontSize * 1.4)
+    }
+
+    var body: some View {
+        Text("…")
+            .font(.system(size: fontSize, weight: .medium))
+            .foregroundStyle(color)
+            .opacity(reduceMotion ? 0.55 : (isDimmed ? 0.28 : 0.82))
+            .frame(maxWidth: .infinity, minHeight: lineHeight, maxHeight: lineHeight, alignment: alignment)
+            .accessibilityLabel("正在翻译")
+            .onAppear {
+                guard !reduceMotion else { return }
+                withAnimation(.easeInOut(duration: 0.7).repeatForever(autoreverses: true)) {
+                    isDimmed = true
+                }
+            }
+    }
+}
+
+struct SegmentContentHeightKey: PreferenceKey {
+    static let defaultValue: CGFloat = 0
+
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = max(value, nextValue())
+    }
+}
+
 struct CaptionPreviewSegmentView: View {
     let segment: CaptionSegment
     let fontSize: CGFloat
     let sessionStartedAt: Date?
     let showsTimestamps: Bool
     let focusLevel: CaptionFocusLevel
+    var liveDraft: LiveTranslationDraft? = nil
     let onRetryTranslation: ((UUID) -> Void)?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var heightLock = CaptionHeightLockState()
 
     private var focusAnimation: Animation? {
         reduceMotion ? nil : .spring(response: 0.42, dampingFraction: 0.86)
@@ -246,6 +319,26 @@ struct CaptionPreviewSegmentView: View {
 
     private var contentAnimation: Animation? {
         reduceMotion ? nil : .easeInOut(duration: 0.16)
+    }
+
+    private var translationFontSize: CGFloat {
+        max(13, fontSize - 1)
+    }
+
+    private var isHeightLocked: Bool {
+        CaptionHeightLockState.isLocked(segment: segment, liveDraft: liveDraft)
+    }
+
+    var showsAwaitingPlaceholder: Bool {
+        guard segment.translatedText == nil else { return false }
+        if let liveDraft, !liveDraft.text.isEmpty {
+            return false
+        }
+        return liveDraft?.isAwaitingFirstToken == true || segment.state == .translating
+    }
+
+    var showsLiveDraftText: Bool {
+        segment.translatedText == nil && (liveDraft?.text.isEmpty == false)
     }
 
     var showsTranslationFailure: Bool {
@@ -276,9 +369,19 @@ struct CaptionPreviewSegmentView: View {
 
             if let translation = segment.translatedText {
                 Text(translation)
-                    .font(.system(size: max(13, fontSize - 1), weight: .medium))
+                    .font(.system(size: translationFontSize, weight: .medium))
                     .foregroundStyle(.secondary)
                     .contentTransition(.opacity)
+            } else if let draft = liveDraft, !draft.text.isEmpty {
+                Text(draft.text)
+                    .font(.system(size: translationFontSize, weight: .medium))
+                    .foregroundStyle(.secondary.opacity(segment.state == .provisional ? 0.82 : 0.92))
+            } else if showsAwaitingPlaceholder {
+                BreathingTranslationPlaceholder(
+                    fontSize: translationFontSize,
+                    alignment: .center,
+                    color: .secondary
+                )
             } else if showsTranslationFailure {
                 HStack(spacing: 8) {
                     Label("翻译失败", systemImage: "exclamationmark.triangle")
@@ -299,6 +402,18 @@ struct CaptionPreviewSegmentView: View {
         .multilineTextAlignment(.center)
         .frame(maxWidth: 780)
         .frame(maxWidth: .infinity)
+        .background(
+            GeometryReader { proxy in
+                Color.clear.preference(key: SegmentContentHeightKey.self, value: proxy.size.height)
+            }
+        )
+        .frame(minHeight: isHeightLocked && heightLock.maxReachedHeight > 0 ? heightLock.maxReachedHeight : nil, alignment: .top)
+        .onPreferenceChange(SegmentContentHeightKey.self) { measuredHeight in
+            heightLock.update(measuredHeight: measuredHeight, isLocked: isHeightLocked)
+        }
+        .onChange(of: isHeightLocked) { _, locked in
+            heightLock.resetIfUnlocked(isLocked: locked)
+        }
         .textSelection(.enabled)
         .padding(.vertical, 6)
         .opacity(focusLevel.opacity)

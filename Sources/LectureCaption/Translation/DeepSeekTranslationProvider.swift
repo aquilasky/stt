@@ -16,11 +16,52 @@ enum DeepSeekTranslationError: LocalizedError, Equatable {
 
 protocol DeepSeekHTTPTransport: Sendable {
     func perform(_ request: URLRequest) async throws -> (Data, URLResponse)
+    func stream(_ request: URLRequest) async throws -> (AsyncThrowingStream<String, Error>, HTTPURLResponse)
+}
+
+extension DeepSeekHTTPTransport {
+    func stream(_ request: URLRequest) async throws -> (AsyncThrowingStream<String, Error>, HTTPURLResponse) {
+        let (data, response) = try await perform(request)
+        guard let httpResponse = response as? HTTPURLResponse else {
+            throw DeepSeekTranslationError.invalidResponse
+        }
+        let text = String(decoding: data, as: UTF8.self)
+        let lineStream = AsyncThrowingStream<String, Error> { continuation in
+            for line in text.split(whereSeparator: \.isNewline) {
+                continuation.yield(String(line))
+            }
+            continuation.finish()
+        }
+        return (lineStream, httpResponse)
+    }
 }
 
 struct URLSessionDeepSeekHTTPTransport: DeepSeekHTTPTransport {
     func perform(_ request: URLRequest) async throws -> (Data, URLResponse) {
         try await URLSession.shared.data(for: request)
+    }
+
+    func stream(_ request: URLRequest) async throws -> (AsyncThrowingStream<String, Error>, HTTPURLResponse) {
+        let (bytes, response) = try await URLSession.shared.bytes(for: request)
+        guard let httpResponse = response as? HTTPURLResponse else {
+            throw DeepSeekTranslationError.invalidResponse
+        }
+        let lineStream = AsyncThrowingStream<String, Error> { continuation in
+            let task = Task {
+                do {
+                    for try await line in bytes.lines {
+                        continuation.yield(line)
+                    }
+                    continuation.finish()
+                } catch {
+                    continuation.finish(throwing: error)
+                }
+            }
+            continuation.onTermination = { _ in
+                task.cancel()
+            }
+        }
+        return (lineStream, httpResponse)
     }
 }
 
@@ -29,17 +70,20 @@ struct DeepSeekTranslationSettings: Sendable, Equatable {
     let model: String
     let timeout: TimeInterval
     let transientRetryDelay: Duration
+    let streamUIThrottleInterval: Duration
 
     init(
         endpoint: URL = URL(string: "https://api.deepseek.com/chat/completions")!,
         model: String = "deepseek-v4-flash",
         timeout: TimeInterval = 20,
-        transientRetryDelay: Duration = .milliseconds(300)
+        transientRetryDelay: Duration = .milliseconds(300),
+        streamUIThrottleInterval: Duration = .milliseconds(100)
     ) {
         self.endpoint = endpoint
         self.model = model
         self.timeout = timeout
         self.transientRetryDelay = transientRetryDelay
+        self.streamUIThrottleInterval = streamUIThrottleInterval
     }
 }
 
@@ -74,6 +118,181 @@ struct DeepSeekTranslationProvider: TranslationProvider {
             }
             return try await translate(request, apiKey: apiKey, includeContext: false)
         }
+    }
+
+    func streamTranslate(
+        _ request: TranslationRequest,
+        onPartialText: @escaping @Sendable (String) async -> Void
+    ) async throws -> TranslationResult {
+        guard let apiKey = try apiKeyLoader(), !apiKey.isEmpty else {
+            throw DeepSeekTranslationError.missingAPIKey
+        }
+
+        do {
+            return try await streamTranslateWithTransientRetry(
+                request,
+                apiKey: apiKey,
+                includeContext: true,
+                onPartialText: onPartialText
+            )
+        } catch let error as DeepSeekTranslationError {
+            guard request.hasTranslationContext,
+                  error.isContextRetryable else {
+                throw error
+            }
+            return try await streamTranslate(
+                request,
+                apiKey: apiKey,
+                includeContext: false,
+                onPartialText: onPartialText
+            )
+        }
+    }
+
+    private func streamTranslateWithTransientRetry(
+        _ request: TranslationRequest,
+        apiKey: String,
+        includeContext: Bool,
+        onPartialText: @escaping @Sendable (String) async -> Void
+    ) async throws -> TranslationResult {
+        do {
+            return try await streamTranslate(
+                request,
+                apiKey: apiKey,
+                includeContext: includeContext,
+                onPartialText: onPartialText
+            )
+        } catch {
+            guard !Task.isCancelled, Self.isTransientRetryable(error) else {
+                throw error
+            }
+            if settings.transientRetryDelay > .zero {
+                try await Task.sleep(for: settings.transientRetryDelay)
+            }
+            try Task.checkCancellation()
+            return try await streamTranslate(
+                request,
+                apiKey: apiKey,
+                includeContext: includeContext,
+                onPartialText: onPartialText
+            )
+        }
+    }
+
+    private func streamTranslate(
+        _ request: TranslationRequest,
+        apiKey: String,
+        includeContext: Bool,
+        onPartialText: @escaping @Sendable (String) async -> Void
+    ) async throws -> TranslationResult {
+        var urlRequest = URLRequest(url: settings.endpoint)
+        urlRequest.httpMethod = "POST"
+        urlRequest.timeoutInterval = settings.timeout
+        urlRequest.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+        urlRequest.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        urlRequest.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+        urlRequest.httpBody = try JSONEncoder().encode(DeepSeekRequest(
+            model: settings.model,
+            messages: messages(for: request, includeContext: includeContext),
+            stream: true,
+            streamOptions: .init(includeUsage: true)
+        ))
+
+        let (lines, httpResponse) = try await transport.stream(urlRequest)
+        try Task.checkCancellation()
+        guard (200...299).contains(httpResponse.statusCode) else {
+            throw DeepSeekTranslationError.requestFailed(statusCode: httpResponse.statusCode)
+        }
+
+        let decoder = JSONDecoder()
+        var accumulated = ""
+        var lastEmitted = ""
+        var lastEmitAt: ContinuousClock.Instant?
+        var capturedUsage: DeepSeekTokenUsage?
+        var sawSSEPayload = false
+        var nonSSEBuffer = ""
+
+        for try await rawLine in lines {
+            try Task.checkCancellation()
+            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !line.isEmpty, !line.hasPrefix(":") else { continue }
+
+            if line.hasPrefix("data:") {
+                sawSSEPayload = true
+                let payload = String(line.dropFirst("data:".count))
+                    .trimmingCharacters(in: .whitespaces)
+                if payload == "[DONE]" {
+                    break
+                }
+                guard let chunkData = payload.data(using: .utf8),
+                      let chunk = try? decoder.decode(DeepSeekStreamChunk.self, from: chunkData) else {
+                    continue
+                }
+                if let usage = chunk.usage {
+                    capturedUsage = usage
+                }
+                if let delta = chunk.choices?.first?.delta?.content, !delta.isEmpty {
+                    accumulated.append(delta)
+                    let trimmed = accumulated.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !trimmed.isEmpty, trimmed != lastEmitted {
+                        let now = ContinuousClock.now
+                        let shouldEmit: Bool
+                        if settings.streamUIThrottleInterval <= .zero {
+                            shouldEmit = true
+                        } else if let lastEmitAt {
+                            shouldEmit = (now - lastEmitAt) >= settings.streamUIThrottleInterval
+                        } else {
+                            shouldEmit = true
+                        }
+                        if shouldEmit {
+                            lastEmitted = trimmed
+                            lastEmitAt = now
+                            await onPartialText(trimmed)
+                        }
+                    }
+                }
+            } else if !sawSSEPayload {
+                nonSSEBuffer.append(line)
+            }
+        }
+
+        try Task.checkCancellation()
+
+        // Fallback for non-SSE JSON responses (e.g. default transport wrapper over perform(_:)).
+        if !sawSSEPayload, !nonSSEBuffer.isEmpty, let data = nonSSEBuffer.data(using: .utf8) {
+            let translation = try DeepSeekResponse.translation(from: data)
+            guard !translation.isEmpty else { throw DeepSeekTranslationError.invalidResponse }
+            await onPartialText(translation)
+            do {
+                let usage = try decoder.decode(DeepSeekUsageEnvelope.self, from: data).usage
+                guard usage.isValid else { throw APIUsageStoreError.invalidRecord }
+                return TranslationResult(
+                    text: translation,
+                    usage: TranslationUsage(tokens: usage, model: settings.model, completedAt: .now)
+                )
+            } catch {
+                return TranslationResult(
+                    text: translation,
+                    usageError: "DeepSeek 响应缺少有效 usage，该请求未计入用量；译文正常显示。"
+                )
+            }
+        }
+
+        let translation = accumulated.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !translation.isEmpty else { throw DeepSeekTranslationError.invalidResponse }
+        if translation != lastEmitted {
+            await onPartialText(translation)
+        }
+        if let usage = capturedUsage, usage.isValid {
+            return TranslationResult(
+                text: translation,
+                usage: TranslationUsage(tokens: usage, model: settings.model, completedAt: .now)
+            )
+        }
+        return TranslationResult(
+            text: translation,
+            usageError: "DeepSeek 响应缺少有效 usage，该请求未计入用量；译文正常显示。"
+        )
     }
 
     private func translateWithTransientRetry(
@@ -118,7 +337,9 @@ struct DeepSeekTranslationProvider: TranslationProvider {
         urlRequest.setValue("application/json", forHTTPHeaderField: "Content-Type")
         urlRequest.httpBody = try JSONEncoder().encode(DeepSeekRequest(
             model: settings.model,
-            messages: messages(for: request, includeContext: includeContext)
+            messages: messages(for: request, includeContext: includeContext),
+            stream: false,
+            streamOptions: nil
         ))
 
         let (data, response) = try await transport.perform(urlRequest)
@@ -212,8 +433,38 @@ extension DeepSeekTranslationProvider {
 private struct DeepSeekRequest: Encodable {
     let model: String
     let messages: [ChatMessage]
-    let stream = false
+    let stream: Bool
+    let streamOptions: StreamOptions?
     let thinking = Thinking(type: "disabled")
+
+    enum CodingKeys: String, CodingKey {
+        case model
+        case messages
+        case stream
+        case streamOptions = "stream_options"
+        case thinking
+    }
+
+    struct StreamOptions: Encodable {
+        let includeUsage: Bool
+
+        enum CodingKeys: String, CodingKey {
+            case includeUsage = "include_usage"
+        }
+    }
+}
+
+private struct DeepSeekStreamChunk: Decodable {
+    let choices: [Choice]?
+    let usage: DeepSeekTokenUsage?
+
+    struct Choice: Decodable {
+        let delta: Delta?
+    }
+
+    struct Delta: Decodable {
+        let content: String?
+    }
 }
 
 private struct ChatMessage: Encodable {

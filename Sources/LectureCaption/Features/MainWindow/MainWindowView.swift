@@ -16,6 +16,7 @@ struct MainWindowView: View {
                 fontSize: appState.captionFontSize,
                 sessionStartedAt: appState.activeSession?.startedAt,
                 showsTimestamps: appState.isCaptionTimestampVisible,
+                liveDrafts: appState.liveTranslationDrafts,
                 onRetryTranslation: { segmentID in
                     appState.retryTranslation(for: segmentID)
                 }

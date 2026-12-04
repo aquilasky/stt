@@ -74,6 +74,7 @@ struct DebugFixtureScript: Codable, Sendable {
         var rules: [TranslationRule]?
         var fallbackPrefix: String?
         var defaultDelayMS: Int?
+        var defaultChunkDelayMS: Int?
         var defaultStatusCode: Int?
         var defaultUsage: DeepSeekTokenUsage?
     }
@@ -81,6 +82,8 @@ struct DebugFixtureScript: Codable, Sendable {
     struct TranslationRule: Codable, Sendable {
         var matchContains: String
         var translatedText: String?
+        var streamChunks: [String]?
+        var chunkDelayMS: Int?
         var statusCode: Int?
         var delayMS: Int?
         var usage: DeepSeekTokenUsage?
@@ -773,6 +776,121 @@ struct FixtureDeepSeekHTTPTransport: DeepSeekHTTPTransport {
         )
         let data = try JSONEncoder().encode(payload)
         return (data, response)
+    }
+
+    func stream(_ request: URLRequest) async throws -> (AsyncThrowingStream<String, Error>, HTTPURLResponse) {
+        let script = try scriptResult.get()
+        let sourceText = extractSourceText(from: request.httpBody)
+        let config = script.translation
+        let matchedRule = config?.rules?.first { rule in
+            !rule.matchContains.isEmpty && sourceText.localizedCaseInsensitiveContains(rule.matchContains)
+        }
+
+        let delayMS = matchedRule?.delayMS ?? config?.defaultDelayMS ?? 0
+        if delayMS > 0 {
+            try await Task.sleep(for: .milliseconds(delayMS))
+        }
+        try Task.checkCancellation()
+
+        let statusCode = matchedRule?.statusCode ?? config?.defaultStatusCode ?? 200
+        let url = request.url ?? DeepSeekTranslationSettings().endpoint
+        let response = HTTPURLResponse(
+            url: url,
+            statusCode: statusCode,
+            httpVersion: "HTTP/1.1",
+            headerFields: ["Content-Type": "text/event-stream"]
+        )!
+
+        guard (200...299).contains(statusCode) else {
+            let emptyStream = AsyncThrowingStream<String, Error> { continuation in
+                continuation.finish()
+            }
+            return (emptyStream, response)
+        }
+
+        let prefix = config?.fallbackPrefix ?? "[译]"
+        let translatedText = matchedRule?.translatedText ?? "\(prefix) \(sourceText)"
+        let chunks: [String]
+        if let configuredChunks = matchedRule?.streamChunks, !configuredChunks.isEmpty {
+            chunks = configuredChunks
+        } else {
+            chunks = Self.defaultStreamChunks(for: translatedText)
+        }
+        let chunkDelayMS = matchedRule?.chunkDelayMS ?? config?.defaultChunkDelayMS ?? 0
+        let usage = matchedRule?.usage ?? config?.defaultUsage ?? DeepSeekTokenUsage(
+            promptTokens: 42,
+            cacheHitTokens: 16,
+            cacheMissTokens: 26,
+            completionTokens: 18,
+            totalTokens: 60
+        )
+
+        let stream = AsyncThrowingStream<String, Error> { continuation in
+            let task = Task {
+                let encoder = JSONEncoder()
+                for (index, chunk) in chunks.enumerated() {
+                    if chunkDelayMS > 0 && index > 0 {
+                        do {
+                            try await Task.sleep(for: .milliseconds(chunkDelayMS))
+                        } catch {
+                            continuation.finish(throwing: CancellationError())
+                            return
+                        }
+                    }
+                    if Task.isCancelled {
+                        continuation.finish(throwing: CancellationError())
+                        return
+                    }
+                    let payload = StreamDeltaResponse(
+                        choices: [.init(delta: .init(content: chunk))],
+                        usage: nil
+                    )
+                    if let data = try? encoder.encode(payload) {
+                        continuation.yield("data: \(String(decoding: data, as: UTF8.self))")
+                    }
+                }
+                if Task.isCancelled {
+                    continuation.finish(throwing: CancellationError())
+                    return
+                }
+                let usagePayload = StreamDeltaResponse(choices: [], usage: usage)
+                if let data = try? encoder.encode(usagePayload) {
+                    continuation.yield("data: \(String(decoding: data, as: UTF8.self))")
+                }
+                continuation.yield("data: [DONE]")
+                continuation.finish()
+            }
+            continuation.onTermination = { _ in
+                task.cancel()
+            }
+        }
+        return (stream, response)
+    }
+
+    private static func defaultStreamChunks(for text: String) -> [String] {
+        guard text.count > 4 else { return [text] }
+        let chunkSize = max(2, (text.count + 2) / 3)
+        var chunks: [String] = []
+        var index = text.startIndex
+        while index < text.endIndex {
+            let next = text.index(index, offsetBy: chunkSize, limitedBy: text.endIndex) ?? text.endIndex
+            chunks.append(String(text[index..<next]))
+            index = next
+        }
+        return chunks
+    }
+
+    private struct StreamDeltaResponse: Encodable {
+        let choices: [Choice]
+        let usage: DeepSeekTokenUsage?
+
+        struct Choice: Encodable {
+            let delta: Delta
+        }
+
+        struct Delta: Encodable {
+            let content: String
+        }
     }
 
     private func extractSourceText(from body: Data?) -> String {

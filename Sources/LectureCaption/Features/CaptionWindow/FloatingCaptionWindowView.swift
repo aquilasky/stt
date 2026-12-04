@@ -41,6 +41,7 @@ struct FloatingCaptionWindowView: View {
                                 ForEach(displayedSegments) { segment in
                                     FloatingCaptionSegmentView(
                                         segment: segment,
+                                        liveDraft: appState.liveTranslationDrafts[segment.id],
                                         mode: appState.floatingCaptionDisplayMode,
                                         fontSize: appState.floatingCaptionFontSize,
                                         sessionStartedAt: appState.activeSession?.startedAt,
@@ -72,6 +73,7 @@ struct FloatingCaptionWindowView: View {
     private func scrollRequest(viewportSize: CGSize) -> FloatingCaptionScrollRequest? {
         FloatingCaptionScrollRequest(
             segments: displayedSegments,
+            liveDrafts: appState.liveTranslationDrafts,
             mode: appState.floatingCaptionDisplayMode,
             fontSize: appState.floatingCaptionFontSize,
             viewportSize: viewportSize,
@@ -84,7 +86,10 @@ struct FloatingCaptionWindowView: View {
     }
 
     private var displayedSegments: [CaptionSegment] {
-        appState.floatingCaptionDisplayMode.visibleSegments(from: appState.captionSegments)
+        appState.floatingCaptionDisplayMode.visibleSegments(
+            from: appState.captionSegments,
+            liveDrafts: appState.liveTranslationDrafts
+        )
     }
 
     private var controls: some View {
@@ -153,10 +158,28 @@ final class FloatingCaptionControlsView: NSView {
 
 private struct FloatingCaptionSegmentView: View {
     let segment: CaptionSegment
+    var liveDraft: LiveTranslationDraft? = nil
     let mode: FloatingCaptionDisplayMode
     let fontSize: CGFloat
     let sessionStartedAt: Date?
     let showsTimestamps: Bool
+    @State private var heightLock = CaptionHeightLockState()
+
+    private var translationFontSize: CGFloat {
+        max(13, fontSize - 3)
+    }
+
+    private var isHeightLocked: Bool {
+        mode != .sourceOnly && CaptionHeightLockState.isLocked(segment: segment, liveDraft: liveDraft)
+    }
+
+    private var showsAwaitingPlaceholder: Bool {
+        guard segment.translatedText == nil else { return false }
+        if let liveDraft, !liveDraft.text.isEmpty {
+            return false
+        }
+        return liveDraft?.isAwaitingFirstToken == true || segment.state == .translating
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
@@ -173,15 +196,42 @@ private struct FloatingCaptionSegmentView: View {
                 Color.clear.frame(height: 1).id(FloatingCaptionTextAnchor.source(segment.id))
             }
 
-            if mode != .sourceOnly, let translation = segment.translatedText {
-                Text(translation)
-                    .font(.system(size: max(13, fontSize - 3), weight: .medium))
-                    .foregroundStyle(.white.opacity(0.82))
-                    .fixedSize(horizontal: false, vertical: true)
-                Color.clear.frame(height: 1).id(FloatingCaptionTextAnchor.translation(segment.id))
+            if mode != .sourceOnly {
+                if let translation = segment.translatedText {
+                    Text(translation)
+                        .font(.system(size: translationFontSize, weight: .medium))
+                        .foregroundStyle(.white.opacity(0.82))
+                        .fixedSize(horizontal: false, vertical: true)
+                    Color.clear.frame(height: 1).id(FloatingCaptionTextAnchor.translation(segment.id))
+                } else if let draft = liveDraft, !draft.text.isEmpty {
+                    Text(draft.text)
+                        .font(.system(size: translationFontSize, weight: .medium))
+                        .foregroundStyle(.white.opacity(segment.state == .provisional ? 0.68 : 0.80))
+                        .fixedSize(horizontal: false, vertical: true)
+                    Color.clear.frame(height: 1).id(FloatingCaptionTextAnchor.translation(segment.id))
+                } else if showsAwaitingPlaceholder {
+                    BreathingTranslationPlaceholder(
+                        fontSize: translationFontSize,
+                        alignment: .leading,
+                        color: .white.opacity(0.66)
+                    )
+                    Color.clear.frame(height: 1).id(FloatingCaptionTextAnchor.translation(segment.id))
+                }
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            GeometryReader { proxy in
+                Color.clear.preference(key: SegmentContentHeightKey.self, value: proxy.size.height)
+            }
+        )
+        .frame(minHeight: isHeightLocked && heightLock.maxReachedHeight > 0 ? heightLock.maxReachedHeight : nil, alignment: .topLeading)
+        .onPreferenceChange(SegmentContentHeightKey.self) { measuredHeight in
+            heightLock.update(measuredHeight: measuredHeight, isLocked: isHeightLocked)
+        }
+        .onChange(of: isHeightLocked) { _, locked in
+            heightLock.resetIfUnlocked(isLocked: locked)
+        }
     }
 }
 
@@ -198,7 +248,14 @@ struct FloatingCaptionScrollRequest: Equatable {
     let viewportSize: CGSize
     let showsTimestamps: Bool
 
-    init?(segments: [CaptionSegment], mode: FloatingCaptionDisplayMode, fontSize: CGFloat, viewportSize: CGSize, showsTimestamps: Bool = false) {
+    init?(
+        segments: [CaptionSegment],
+        liveDrafts: [UUID: LiveTranslationDraft] = [:],
+        mode: FloatingCaptionDisplayMode,
+        fontSize: CGFloat,
+        viewportSize: CGSize,
+        showsTimestamps: Bool = false
+    ) {
         guard let latest = segments.last else { return nil }
         self.mode = mode
         self.fontSize = fontSize
@@ -210,10 +267,15 @@ struct FloatingCaptionScrollRequest: Equatable {
             visibleText = segments.map(\.sourceText)
         case .bilingual:
             anchor = .source(latest.id)
-            visibleText = segments.flatMap { [$0.sourceText, $0.translatedText ?? ""] }
+            visibleText = segments.flatMap { segment in
+                let displayTranslation = segment.translatedText ?? liveDrafts[segment.id]?.text ?? ""
+                return [segment.sourceText, displayTranslation]
+            }
         case .translationOnly:
             anchor = .translation(latest.id)
-            visibleText = segments.map { $0.translatedText ?? "" }
+            visibleText = segments.map { segment in
+                segment.translatedText ?? liveDrafts[segment.id]?.text ?? ""
+            }
         }
     }
 }
