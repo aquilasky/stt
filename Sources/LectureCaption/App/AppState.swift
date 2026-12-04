@@ -42,6 +42,7 @@ final class AppState {
     @ObservationIgnored private let listeningPreferences: UserDefaults
     @ObservationIgnored private let credentialsStore: LocalCredentialsStore
     var phase: SessionPhase = .idle
+    private(set) var speechSessionState: SpeechSessionState = .idle
     private(set) var isStoppingSession = false
     var isInputActive = false
     var inputLevelDBFS: Float = -96
@@ -69,26 +70,19 @@ final class AppState {
 
     @ObservationIgnored private let floatingCaptionController = FloatingCaptionWindowController()
     @ObservationIgnored private let audioCaptureController = AudioCaptureController()
+    @ObservationIgnored private var lastMeterUpdateAt: TimeInterval = 0
     @ObservationIgnored private var silenceStartedAt: TimeInterval?
     @ObservationIgnored private var sessionGeneration = 0
-    @ObservationIgnored private var provider: AliyunRealtimeSTTProvider?
-    @ObservationIgnored private var providerEventsTask: Task<Void, Never>?
+    @ObservationIgnored private var speechCoordinator: SpeechSessionCoordinator?
+    @ObservationIgnored private var hasFatalSpeechError = false
     @ObservationIgnored private var transcriptStabilizer = TranscriptStabilizer()
-    @ObservationIgnored private var providerIsReady = false
-    @ObservationIgnored private var isFinishingProvider = false
-    @ObservationIgnored private var pendingProviderAudio: [PCM16Frame] = []
-    @ObservationIgnored private var isSendingProviderAudio = false
-    @ObservationIgnored private var restartProviderAfterFinish = false
-    @ObservationIgnored private var restartPreRollData: Data?
-    @ObservationIgnored private var restartPreRollEndedAt: TimeInterval?
-    @ObservationIgnored private var preRollEndedAt: TimeInterval?
-    @ObservationIgnored private var providerTaskAudioStartedAt: TimeInterval?
-    @ObservationIgnored private var sessionTimeline: SessionTimeline?
     @ObservationIgnored private var liveTranslationCoordinator: LiveTranslationCoordinator?
     @ObservationIgnored private var translatedSegmentIDs: Set<UUID> = []
     @ObservationIgnored private var inFlightTranslationIDs: Set<UUID> = []
-    @ObservationIgnored private var providerFinishWaiters: [UUID: CheckedContinuation<Bool, Never>] = [:]
     @ObservationIgnored private let translationProviderOverride: (any TranslationProvider)?
+    @ObservationIgnored private let speechProviderFactoryOverride: SpeechSessionCoordinator.ProviderFactory?
+    @ObservationIgnored private let speechSessionPolicy: SpeechSessionPolicy
+    @ObservationIgnored private let networkMonitorFactory: @Sendable () -> any NetworkPathMonitoring
     @ObservationIgnored private let partialTranslationDebounce: Duration
     @ObservationIgnored private let stopASRDrainTimeout: Duration
     @ObservationIgnored private let stopTranslationDrainTimeout: Duration
@@ -118,7 +112,10 @@ final class AppState {
             translationProvider: nil,
             partialTranslationDebounce: .milliseconds(220),
             stopASRDrainTimeout: .milliseconds(2_500),
-            stopTranslationDrainTimeout: .seconds(4)
+            stopTranslationDrainTimeout: .seconds(4),
+            speechSessionPolicy: .init(),
+            speechProviderFactory: nil,
+            networkMonitorFactory: { SystemNetworkPathMonitor() }
         )
     }
 
@@ -130,11 +127,17 @@ final class AppState {
         translationProvider: (any TranslationProvider)? = nil,
         partialTranslationDebounce: Duration = .milliseconds(220),
         stopASRDrainTimeout: Duration = .milliseconds(2_500),
-        stopTranslationDrainTimeout: Duration = .seconds(4)
+        stopTranslationDrainTimeout: Duration = .seconds(4),
+        speechSessionPolicy: SpeechSessionPolicy = .init(),
+        speechProviderFactory: SpeechSessionCoordinator.ProviderFactory? = nil,
+        networkMonitorFactory: @escaping @Sendable () -> any NetworkPathMonitoring = { SystemNetworkPathMonitor() }
     ) {
         self.listeningPreferences = listeningPreferences
         self.credentialsStore = credentialsStore
         self.translationProviderOverride = translationProvider
+        self.speechSessionPolicy = speechSessionPolicy
+        self.speechProviderFactoryOverride = speechProviderFactory
+        self.networkMonitorFactory = networkMonitorFactory
         self.partialTranslationDebounce = partialTranslationDebounce
         self.stopASRDrainTimeout = stopASRDrainTimeout
         self.stopTranslationDrainTimeout = stopTranslationDrainTimeout
@@ -322,6 +325,7 @@ final class AppState {
             targetLanguage: targetLanguage,
             glossary: glossary
         )
+        let timeline: SessionTimeline
         if isContinuationPrepared {
             activeSession?.context = context
             activeSession?.provider = speechProvider
@@ -329,14 +333,14 @@ final class AppState {
             where captionSegments[index].state == .translating && captionSegments[index].translatedText == nil {
                 captionSegments[index].state = .translationFailed
             }
-            sessionTimeline = SessionTimeline(
+            timeline = SessionTimeline(
                 audioSessionStartedAt: ProcessInfo.processInfo.systemUptime,
                 initialMappedTime: continuedSessionMinimumTimestamp
             )
             isContinuationPrepared = false
         } else {
             activeSession = LectureSession(context: context, provider: speechProvider)
-            sessionTimeline = SessionTimeline(audioSessionStartedAt: ProcessInfo.processInfo.systemUptime)
+            timeline = SessionTimeline(audioSessionStartedAt: ProcessInfo.processInfo.systemUptime)
             captionSegments = []
             transcriptStabilizer = TranscriptStabilizer()
             translatedSegmentIDs = []
@@ -346,9 +350,17 @@ final class AppState {
         inFlightTranslationIDs.removeAll()
         liveTranslationDrafts.removeAll()
         self.liveTranslationCoordinator = makeLiveTranslationCoordinator(generation: generation)
-        clearPendingProviderAudio()
+
+        await speechCoordinator?.stopImmediately()
+        let coordinator = makeSpeechSessionCoordinator(timeline: timeline, generation: generation)
+        await coordinator.startCommandProcessing()
+        self.speechCoordinator = coordinator
+        speechSessionState = .idle
+        hasFatalSpeechError = false
+
         isInputActive = false
         inputLevelDBFS = -96
+        lastMeterUpdateAt = 0
         captureError = nil
         silenceStartedAt = nil
         phase = .monitoringLocal
@@ -368,6 +380,9 @@ final class AppState {
             }
         } catch {
             guard generation == sessionGeneration else { return }
+            await speechCoordinator?.stopImmediately()
+            speechCoordinator = nil
+            speechSessionState = .idle
             captureError = error.localizedDescription
             phase = .idle
             if wasContinuationPrepared {
@@ -387,6 +402,8 @@ final class AppState {
 
     func resumeSession() {
         guard phase == .manuallyPaused, !isStoppingSession else { return }
+        hasFatalSpeechError = false
+        captureError = nil
         phase = .monitoringLocal
         if isInputActive {
             startProviderIfNeeded(preRollData: nil, preRollEndedAt: nil)
@@ -398,18 +415,21 @@ final class AppState {
         isStoppingSession = true
         defer { isStoppingSession = false }
 
-        discardPendingProviderRestart()
         audioCaptureController.stop()
         isInputActive = false
+        inputLevelDBFS = -96
+        lastMeterUpdateAt = 0
         silenceStartedAt = nil
 
-        if let activeProvider = provider {
-            requestProviderFinish()
-            let asrFinished = await waitForProviderFinish(timeout: stopASRDrainTimeout)
-            if !asrFinished, let remainingProvider = provider, remainingProvider === activeProvider {
-                providerEventsTask?.cancel()
-                await clearProvider(remainingProvider)
-            }
+        if let activeSpeechCoordinator = speechCoordinator {
+            let tailChunk = audioCaptureController.flushPendingChunk()
+            _ = await activeSpeechCoordinator.finishAndWait(
+                tailFrame: tailChunk,
+                timeout: stopASRDrainTimeout
+            )
+            await activeSpeechCoordinator.stopImmediately()
+            speechCoordinator = nil
+            speechSessionState = .idle
         }
 
         _ = finalizeProviderTranscriptSynchronously()
@@ -486,7 +506,12 @@ final class AppState {
 
     private func receiveAudioPipelineOutput(_ output: AudioCaptureUpdate) {
         guard !isStoppingSession else { return }
-        inputLevelDBFS = output.levelDBFS
+        let now = RecognitionDiagnostics.now
+        let activityChanged = (isInputActive != output.isInputActive)
+        if activityChanged || lastMeterUpdateAt == 0 || (now - lastMeterUpdateAt) >= Self.meterUpdateInterval {
+            inputLevelDBFS = output.levelDBFS
+            lastMeterUpdateAt = now
+        }
         receiveInputActivity(output.isInputActive)
 
         if output.isInputActive,
@@ -494,11 +519,9 @@ final class AppState {
             startProviderIfNeeded(preRollData: output.preRollData, preRollEndedAt: output.endedAt)
         }
 
-        if (phase == .activatingProvider || phase == .recognizing),
-           !output.chunks.isEmpty,
-           provider != nil,
-           !isFinishingProvider {
-            enqueueProviderAudio(output.chunks)
+        if let speechCoordinator,
+           phase == .monitoringLocal || phase == .activatingProvider || phase == .recognizing || phase == .autoPaused {
+            speechCoordinator.enqueueAudio(chunks: output.chunks, isInputActive: output.isInputActive)
         }
 
         guard phase == .recognizing else {
@@ -519,15 +542,41 @@ final class AppState {
         }
     }
 
-    private func startProviderIfNeeded(preRollData: Data?, preRollEndedAt: TimeInterval?) {
-        if provider != nil {
-            if isFinishingProvider {
-                restartProviderAfterFinish = true
-                restartPreRollData = preRollData
-                restartPreRollEndedAt = preRollEndedAt
-            }
-            return
+    private func makeSpeechSessionCoordinator(
+        timeline: SessionTimeline,
+        generation: Int
+    ) -> SpeechSessionCoordinator {
+        let store = credentialsStore
+        let factory: SpeechSessionCoordinator.ProviderFactory = speechProviderFactoryOverride ?? { settings, usageStore, sessionID in
+            AliyunRealtimeSTTProvider.localCredentialsBacked(
+                settings: settings,
+                usageStore: usageStore,
+                sessionID: sessionID,
+                store: store
+            )
         }
+        return SpeechSessionCoordinator(
+            timeline: timeline,
+            policy: speechSessionPolicy,
+            usageStore: apiUsageStore,
+            sessionID: activeSession?.id,
+            networkMonitor: networkMonitorFactory(),
+            providerFactory: factory,
+            onEvent: { [weak self] event in
+                await self?.receiveSpeechCoordinatorEvent(event, generation: generation)
+            }
+        )
+    }
+
+    private func startProviderIfNeeded(preRollData: Data?, preRollEndedAt: TimeInterval?) {
+        guard let speechCoordinator, !hasFatalSpeechError else { return }
+        switch speechSessionState {
+        case .connecting, .streaming, .reconnecting:
+            return
+        case .idle, .draining:
+            break
+        }
+
         let workspaceID = aliyunWorkspaceID.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !workspaceID.isEmpty else {
             captureError = "请先填写阿里云 Workspace ID。"
@@ -537,67 +586,50 @@ final class AppState {
         listeningPreferences.set(workspaceID, forKey: Self.aliyunWorkspaceIDKey)
         listeningPreferences.set(aliyunRegion.rawValue, forKey: Self.aliyunRegionKey)
 
-        let provider = AliyunRealtimeSTTProvider.localCredentialsBacked(
-            settings: AliyunRealtimeSettings(workspaceID: workspaceID, region: aliyunRegion),
-            usageStore: apiUsageStore, sessionID: activeSession?.id, store: credentialsStore
-        )
-        self.provider = provider
-        transcriptStabilizer.beginProviderTask()
-        providerIsReady = false
-        isFinishingProvider = false
-        self.preRollEndedAt = preRollEndedAt
-        providerTaskAudioStartedAt = nil
-        phase = .activatingProvider
+        let settings = AliyunRealtimeSettings(workspaceID: workspaceID, region: aliyunRegion)
         let configuration = SpeechConfiguration(
             provider: .aliyunRealtime,
             sourceLanguage: sourceLanguage,
             sampleRate: 16_000,
             glossary: glossary
         )
-        let events = provider.events()
-        providerEventsTask = Task { [weak self] in
-            do {
-                try await provider.start(configuration: configuration)
-                for try await event in events {
-                    await self?.receiveTranscriptEvent(event, from: provider, preRollData: preRollData)
-                }
-                await self?.clearProvider(provider)
-            } catch {
-                await self?.handleProviderError(error, from: provider)
-            }
+        if speechSessionState == .idle {
+            phase = .activatingProvider
         }
+        speechCoordinator.enqueueActivate(
+            settings: settings,
+            configuration: configuration,
+            preRollData: preRollData,
+            preRollEndedAt: preRollEndedAt
+        )
     }
 
-    private func receiveTranscriptEvent(
-        _ event: TranscriptEvent,
-        from provider: AliyunRealtimeSTTProvider,
-        preRollData: Data?
+    private func receiveSpeechCoordinatorEvent(
+        _ event: SpeechSessionCoordinatorEvent,
+        generation: Int
     ) async {
-        guard self.provider === provider else { return }
+        guard sessionGeneration == generation else { return }
         switch event {
-        case .ready:
-            if !isStoppingSession {
-                phase = .recognizing
+        case let .stateChanged(newState):
+            speechSessionState = newState
+            switch newState {
+            case .connecting, .reconnecting:
+                if !isStoppingSession && phase != .completed && phase != .manuallyPaused {
+                    phase = .activatingProvider
+                }
+            case .streaming:
+                if !isStoppingSession && phase != .completed && phase != .manuallyPaused {
+                    phase = .recognizing
+                }
+            case .idle, .draining:
+                break
             }
-            if let preRollData, !preRollData.isEmpty {
-                discardBufferedAudio(through: preRollEndedAt)
-                let preRollStartedAt = (preRollEndedAt ?? 0) - pcm16Duration(preRollData)
-                beginProviderTimelineIfNeeded(audioStartedAt: preRollStartedAt)
-                pendingProviderAudio.insert(
-                    PCM16Frame(
-                        sequence: -1,
-                        data: preRollData,
-                        sampleRate: 16_000,
-                        startedAt: preRollStartedAt
-                    ),
-                    at: 0
-                )
-            }
-            providerIsReady = true
-            drainProviderAudio()
-        case .partial, .final:
+
+        case .beginProviderTask:
+            transcriptStabilizer.beginProviderTask()
+
+        case let .transcript(timelineEvent):
             guard phase != .completed, activeSession?.endedAt == nil else { return }
-            guard let timelineEvent = mapToSessionTimeline(event) else { return }
             let applyStarted = RecognitionDiagnostics.now
             applyTranscriptUpdate(transcriptStabilizer.apply(timelineEvent))
             RecognitionDiagnostics.shared.record(.transcriptApplyMS, (RecognitionDiagnostics.now - applyStarted) * 1000)
@@ -605,46 +637,26 @@ final class AppState {
             if case .final = timelineEvent {
                 saveCurrentSession()
             }
-        case let .failed(code, message):
-            captureError = AliyunServerError(code: code, message: message).localizedDescription
-            discardPendingProviderRestart()
-            let promoted = finalizeProviderTranscriptSynchronously()
-            await clearProvider(provider)
-            if promoted && !isStoppingSession {
-                await persistPromotedTranscriptIfActive()
-            }
-            if phase != .completed && phase != .manuallyPaused && !isStoppingSession {
-                phase = .monitoringLocal
-            }
-        case .finished:
-            let promoted = finalizeProviderTranscriptSynchronously()
-            await clearProvider(provider)
-            if promoted && !isStoppingSession {
-                await persistPromotedTranscriptIfActive()
-            }
-            if phase != .completed && phase != .manuallyPaused && !isStoppingSession {
-                phase = .monitoringLocal
-            }
-            if !isStoppingSession && restartProviderAfterFinish {
-                restartProviderAfterFinish = false
-                let preRollData = restartPreRollData
-                restartPreRollData = nil
-                startProviderIfNeeded(preRollData: preRollData, preRollEndedAt: restartPreRollEndedAt)
-            }
-        }
-    }
 
-    private func handleProviderError(_ error: Error, from provider: AliyunRealtimeSTTProvider) async {
-        guard self.provider === provider else { return }
-        captureError = error.localizedDescription
-        discardPendingProviderRestart()
-        let promoted = finalizeProviderTranscriptSynchronously()
-        await clearProvider(provider)
-        if promoted && !isStoppingSession {
-            await persistPromotedTranscriptIfActive()
-        }
-        if phase != .completed && phase != .manuallyPaused && !isStoppingSession {
-            phase = .monitoringLocal
+        case let .finalizeProvisionals(persistIfActive):
+            let promoted = finalizeProviderTranscriptSynchronously()
+            if promoted && persistIfActive && !isStoppingSession {
+                await persistPromotedTranscriptIfActive()
+            }
+
+        case .taskFinishedCleanly:
+            if phase != .completed && phase != .manuallyPaused && !isStoppingSession {
+                phase = .monitoringLocal
+            }
+
+        case let .fatalError(message):
+            hasFatalSpeechError = true
+            captureError = message
+            isInputActive = false
+            silenceStartedAt = nil
+            if phase != .completed && !isStoppingSession {
+                phase = .manuallyPaused
+            }
         }
     }
 
@@ -665,173 +677,9 @@ final class AppState {
     }
 
     private func requestProviderFinish() {
-        guard provider != nil else { return }
-        guard !isFinishingProvider else { return }
-        isFinishingProvider = true
-        if let tailChunk = audioCaptureController.flushPendingChunk(), !tailChunk.data.isEmpty {
-            enqueueProviderAudio([tailChunk])
-        } else {
-            drainProviderAudio()
-        }
-    }
-
-    private func clearProvider(_ provider: AliyunRealtimeSTTProvider) async {
-        guard self.provider === provider else { return }
-        self.provider = nil
-        providerEventsTask = nil
-        clearPendingProviderAudio()
-        providerIsReady = false
-        isFinishingProvider = false
-        preRollEndedAt = nil
-        providerTaskAudioStartedAt = nil
-        await provider.stop()
-        resumeAllProviderFinishWaiters(finished: true)
-    }
-
-    private func waitForProviderFinish(timeout: Duration) async -> Bool {
-        if provider == nil {
-            return true
-        }
-        guard timeout > .zero else {
-            return false
-        }
-        let waiterID = UUID()
-        let timeoutTask = Task { @MainActor [weak self] in
-            do {
-                try await Task.sleep(for: timeout)
-            } catch {
-                return
-            }
-            self?.finishProviderWaiter(id: waiterID, finished: false)
-        }
-        let finished = await withTaskCancellationHandler {
-            await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
-                if provider == nil {
-                    continuation.resume(returning: true)
-                } else if Task.isCancelled {
-                    continuation.resume(returning: false)
-                } else {
-                    providerFinishWaiters[waiterID] = continuation
-                }
-            }
-        } onCancel: {
-            Task { @MainActor [weak self] in
-                self?.finishProviderWaiter(id: waiterID, finished: false)
-            }
-        }
-        timeoutTask.cancel()
-        return finished
-    }
-
-    private func finishProviderWaiter(id: UUID, finished: Bool) {
-        guard let continuation = providerFinishWaiters.removeValue(forKey: id) else { return }
-        continuation.resume(returning: finished)
-    }
-
-    private func resumeAllProviderFinishWaiters(finished: Bool) {
-        let waiters = providerFinishWaiters
-        providerFinishWaiters.removeAll(keepingCapacity: false)
-        for continuation in waiters.values {
-            continuation.resume(returning: finished)
-        }
-    }
-
-    private func enqueueProviderAudio(_ audio: [PCM16Frame]) {
-        pendingProviderAudio.append(contentsOf: audio.filter { !$0.data.isEmpty })
-        RecognitionDiagnostics.shared.record(.queuedChunks, Double(pendingProviderAudio.count))
-        let maximumQueuedChunks = 250
-        if pendingProviderAudio.count > maximumQueuedChunks {
-            RecognitionDiagnostics.shared.record(.droppedChunks, Double(pendingProviderAudio.count - maximumQueuedChunks))
-            pendingProviderAudio.removeFirst(pendingProviderAudio.count - maximumQueuedChunks)
-        }
-        drainProviderAudio()
-    }
-
-    private func drainProviderAudio() {
-        guard providerIsReady,
-              !isSendingProviderAudio,
-              let provider else {
-            return
-        }
-        isSendingProviderAudio = true
-        Task { [weak self] in
-            while let self,
-                  self.provider === provider,
-                  self.providerIsReady,
-                  !self.pendingProviderAudio.isEmpty {
-                let audio = self.pendingProviderAudio.removeFirst()
-                if audio.sequence >= 0 {
-                    RecognitionDiagnostics.shared.record(.queuedAudioAgeMS, max(0, RecognitionDiagnostics.now - audio.startedAt) * 1000)
-                }
-                self.beginProviderTimelineIfNeeded(audioStartedAt: audio.startedAt)
-                do {
-                    try await provider.send(audio: audio.data)
-                } catch {
-                    await self.handleProviderError(error, from: provider)
-                    break
-                }
-            }
-            self?.isSendingProviderAudio = false
-            guard let self,
-                  self.provider === provider,
-                  self.isFinishingProvider,
-                  self.pendingProviderAudio.isEmpty else {
-                return
-            }
-            do {
-                try await provider.flush()
-            } catch {
-                await self.handleProviderError(error, from: provider)
-            }
-        }
-    }
-
-    private func clearPendingProviderAudio() {
-        pendingProviderAudio.removeAll(keepingCapacity: false)
-        isSendingProviderAudio = false
-    }
-
-    private func discardPendingProviderRestart() {
-        restartProviderAfterFinish = false
-        restartPreRollData = nil
-        restartPreRollEndedAt = nil
-    }
-
-    private func beginProviderTimelineIfNeeded(audioStartedAt: TimeInterval) {
-        guard providerTaskAudioStartedAt == nil else { return }
-        providerTaskAudioStartedAt = audioStartedAt
-        sessionTimeline?.beginProviderTask(audioStartedAt: audioStartedAt)
-    }
-
-    private func mapToSessionTimeline(_ event: TranscriptEvent) -> TranscriptEvent? {
-        sessionTimeline?.map(event)
-    }
-
-    private func pcm16Duration(_ data: Data, sampleRate: Double = 16_000) -> TimeInterval {
-        Double(data.count) / (sampleRate * 2)
-    }
-
-    private func discardBufferedAudio(through endTime: TimeInterval?) {
-        guard let endTime else { return }
-        while let first = pendingProviderAudio.first {
-            let firstEnd = first.startedAt + first.duration
-            if firstEnd <= endTime {
-                pendingProviderAudio.removeFirst()
-                continue
-            }
-            if first.startedAt < endTime {
-                let overlapDuration = endTime - first.startedAt
-                let overlapBytes = Int((overlapDuration * first.sampleRate).rounded(.down)) * 2
-                let trimmedData = Data(first.data.dropFirst(min(overlapBytes, first.data.count)))
-                pendingProviderAudio[0] = PCM16Frame(
-                    sequence: first.sequence,
-                    data: trimmedData,
-                    sampleRate: first.sampleRate,
-                    startedAt: endTime
-                )
-            }
-            break
-        }
+        guard let speechCoordinator else { return }
+        let tailChunk = audioCaptureController.flushPendingChunk()
+        speechCoordinator.enqueueFinish(tailFrame: tailChunk)
     }
 
     func removeGlossaryEntry(id: UUID) {
@@ -957,6 +805,7 @@ final class AppState {
     private static let aliyunWorkspaceIDKey = "aliyun-workspace-id"
     private static let aliyunRegionKey = "aliyun-region"
     private static let autoPauseIntervalKey = "auto-pause-interval"
+    private static let meterUpdateInterval: TimeInterval = 0.055
     private static let minimumCaptionFontSize: CGFloat = 14
     private static let maximumCaptionFontSize: CGFloat = 30
     private static let captionFontSizeStep: CGFloat = 2

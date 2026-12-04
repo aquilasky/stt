@@ -44,9 +44,18 @@ struct DebugFixtureScript: Codable, Sendable {
 
     struct ASRScript: Codable, Sendable {
         var events: [ASREvent]?
+        var reconnectEvents: [ASREvent]?
         var finishEvents: [ASREvent]?
         var finishDelayMS: Int?
         var failure: ASRFailure?
+        var dropAfterAudioBytes: Int?
+        var stallHandshakeAttempts: Int?
+        var sendDelayMS: Int?
+        var failPingOnAttempt: Int?
+        var handshakeTimeoutMS: Int?
+        var sendTimeoutMS: Int?
+        var pingIntervalMS: Int?
+        var pingTimeoutMS: Int?
     }
 
     struct ASREvent: Codable, Sendable {
@@ -189,6 +198,18 @@ enum DebugFixtureHarness {
         )
     }
 
+    private static let fixtureAttemptLock = NSLock()
+    private nonisolated(unsafe) static var fixtureAttemptsBySession: [UUID: Int] = [:]
+
+    private static func nextFixtureAttempt(for sessionID: UUID?) -> Int {
+        guard let sessionID else { return 1 }
+        return fixtureAttemptLock.withLock {
+            let next = (fixtureAttemptsBySession[sessionID] ?? 0) + 1
+            fixtureAttemptsBySession[sessionID] = next
+            return next
+        }
+    }
+
     static func makeAliyunProvider(
         settings: AliyunRealtimeSettings,
         usageStore: APIUsageStore?,
@@ -196,13 +217,22 @@ enum DebugFixtureHarness {
     ) -> AliyunRealtimeSTTProvider? {
         guard let scriptPath = environmentValue(for: fixtureScriptKey) else { return nil }
         let scriptResult = loadFixtureScript(from: scriptPath)
-        let transport = FixtureAliyunWebSocketTransport(scriptResult: scriptResult)
+        let attempt = nextFixtureAttempt(for: sessionID)
+        let transport = FixtureAliyunWebSocketTransport(scriptResult: scriptResult, connectionAttempt: attempt)
+        var timeouts = AliyunRealtimeTimeouts()
+        if case let .success(script) = scriptResult, let asr = script.asr {
+            if let ms = asr.handshakeTimeoutMS, ms > 0 { timeouts.handshake = .milliseconds(ms) }
+            if let ms = asr.sendTimeoutMS, ms > 0 { timeouts.send = .milliseconds(ms) }
+            if let ms = asr.pingIntervalMS, ms > 0 { timeouts.pingInterval = .milliseconds(ms) }
+            if let ms = asr.pingTimeoutMS, ms > 0 { timeouts.pingTimeout = .milliseconds(ms) }
+        }
         return AliyunRealtimeSTTProvider(
             settings: settings,
             apiKeyLoader: { "fixture-dashscope-key" },
             transport: transport,
             usageStore: usageStore,
-            sessionID: sessionID
+            sessionID: sessionID,
+            timeouts: timeouts
         )
     }
 
@@ -384,6 +414,7 @@ final class FileAudioCapture: AudioCaptureService, @unchecked Sendable {
 
 actor FixtureAliyunWebSocketTransport: AliyunWebSocketTransport {
     private let scriptResult: Result<DebugFixtureScript, Error>
+    private let connectionAttempt: Int
     private var script: DebugFixtureScript?
     private var isConnected = false
     private var isClosed = false
@@ -396,8 +427,9 @@ actor FixtureAliyunWebSocketTransport: AliyunWebSocketTransport {
     private var receiveWaiter: CheckedContinuation<String, Error>?
     private var scheduledEmissionTasks: [Task<Void, Never>] = []
 
-    init(scriptResult: Result<DebugFixtureScript, Error>) {
+    init(scriptResult: Result<DebugFixtureScript, Error>, connectionAttempt: Int = 1) {
         self.scriptResult = scriptResult
+        self.connectionAttempt = max(1, connectionAttempt)
     }
 
     func connect(request: URLRequest) async throws {
@@ -434,8 +466,11 @@ actor FixtureAliyunWebSocketTransport: AliyunWebSocketTransport {
                 throw DebugFixtureError.invalidRunTask("缺少有效的 ASR PCM 参数。")
             }
             activeTaskID = taskID
-            enqueue(Self.lifecycleEventJSON(event: "task-started", taskID: taskID))
-            scheduleEligibleEvents()
+            let stallAttempts = script?.asr?.stallHandshakeAttempts ?? 0
+            if connectionAttempt > stallAttempts {
+                enqueue(Self.lifecycleEventJSON(event: "task-started", taskID: taskID))
+                scheduleEligibleEvents()
+            }
 
         case "finish-task":
             guard let taskID = activeTaskID, message.header.taskID == taskID else {
@@ -452,8 +487,26 @@ actor FixtureAliyunWebSocketTransport: AliyunWebSocketTransport {
 
     func send(data: Data) async throws {
         guard isConnected, !isClosed else { throw URLError(.notConnectedToInternet) }
+        if let delayMS = script?.asr?.sendDelayMS, delayMS > 0 {
+            try await Task.sleep(for: .milliseconds(delayMS))
+        }
+        guard isConnected, !isClosed else { throw URLError(.notConnectedToInternet) }
         totalAudioBytes += data.count
+        if connectionAttempt == 1,
+           let dropAfter = script?.asr?.dropAfterAudioBytes,
+           totalAudioBytes >= dropAfter {
+            simulateUnexpectedDrop()
+            throw URLError(.networkConnectionLost)
+        }
         scheduleEligibleEvents()
+    }
+
+    func ping() async throws {
+        guard isConnected, !isClosed else { throw URLError(.notConnectedToInternet) }
+        if script?.asr?.failPingOnAttempt == connectionAttempt {
+            simulateUnexpectedDrop()
+            throw URLError(.timedOut)
+        }
     }
 
     func receive() async throws -> String {
@@ -488,6 +541,26 @@ actor FixtureAliyunWebSocketTransport: AliyunWebSocketTransport {
         cancelReceiveWaiter()
     }
 
+    private var activeScriptEvents: [DebugFixtureScript.ASREvent] {
+        if connectionAttempt >= 2, let reconnectEvents = script?.asr?.reconnectEvents {
+            return reconnectEvents
+        }
+        return script?.asr?.events ?? []
+    }
+
+    private func simulateUnexpectedDrop() {
+        isClosed = true
+        isConnected = false
+        for task in scheduledEmissionTasks {
+            task.cancel()
+        }
+        scheduledEmissionTasks.removeAll()
+        if let waiter = receiveWaiter {
+            receiveWaiter = nil
+            waiter.resume(throwing: URLError(.networkConnectionLost))
+        }
+    }
+
     private func scheduleEligibleEvents() {
         guard let taskID = activeTaskID,
               !hasScheduledTermination,
@@ -495,7 +568,7 @@ actor FixtureAliyunWebSocketTransport: AliyunWebSocketTransport {
             return
         }
 
-        let events = script?.asr?.events ?? []
+        let events = activeScriptEvents
         while nextEventIndex < events.count {
             let event = events[nextEventIndex]
             let threshold = event.afterAudioBytes ?? 1
@@ -524,7 +597,7 @@ actor FixtureAliyunWebSocketTransport: AliyunWebSocketTransport {
         guard !hasScheduledTermination else { return }
         hasScheduledTermination = true
 
-        let events = script?.asr?.events ?? []
+        let events = activeScriptEvents
         let remainingEvents = nextEventIndex < events.count ? Array(events[nextEventIndex...]) : []
         nextEventIndex = events.count
         let finishEvents = script?.asr?.finishEvents ?? []
