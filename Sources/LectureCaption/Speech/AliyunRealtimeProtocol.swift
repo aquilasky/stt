@@ -95,13 +95,17 @@ enum AliyunRealtimeProtocol {
         settings: AliyunRealtimeSettings,
         speech: SpeechConfiguration
     ) throws -> String {
-        let vocabulary = Dictionary(
-            uniqueKeysWithValues: speech.glossary.map { ($0.source, 3) }
-        )
+        let vocabulary = speech.glossary.reduce(into: [String: Int]()) { result, entry in
+            let source = entry.source.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !source.isEmpty else { return }
+            result[source] = 3
+        }
+        let isQwenAudioModel = settings.model.lowercased().hasPrefix("qwen-audio-")
         let parameters = RunTaskParameters(
             format: "pcm",
             sampleRate: Int(speech.sampleRate.rounded()),
-            semanticPunctuationEnabled: false,
+            punctuationPredictionEnabled: true,
+            semanticPunctuationEnabled: isQwenAudioModel ? nil : false,
             maxSentenceSilence: 1_300,
             heartbeat: true,
             languageHints: languageHints(for: speech.sourceLanguage),
@@ -122,38 +126,74 @@ enum AliyunRealtimeProtocol {
     }
 
     static func parseServerEvent(_ text: String, expectedTaskID: String) throws -> TranscriptEvent? {
+        try parseServerEvents(text, expectedTaskID: expectedTaskID).first
+    }
+
+    static func parseServerEvents(_ text: String, expectedTaskID: String) throws -> [TranscriptEvent] {
         let response = try JSONDecoder().decode(ServerEvent.self, from: Data(text.utf8))
         guard response.header.taskID == nil || response.header.taskID == expectedTaskID else {
-            return nil
+            return []
         }
 
         switch response.header.event {
         case "task-started":
-            return .ready
+            return [.ready]
         case "task-finished":
-            return .finished
+            return [.finished]
         case "task-failed":
-            return .failed(
+            return [.failed(
                 code: response.header.errorCode ?? "UNKNOWN",
                 message: response.header.errorMessage ?? "The recognition task failed."
-            )
+            )]
         case "result-generated":
-            guard let sentence = response.payload?.output?.sentence,
+            guard let output = response.payload?.output,
+                  let sentence = output.sentence,
+                  sentence.heartbeat != true,
                   let sentenceID = sentence.sentenceID,
-                  sentenceID != 0,
-                  let text = sentence.text?.trimmingCharacters(in: .whitespacesAndNewlines),
-                  !text.isEmpty else {
-                return nil
+                  sentenceID != 0 else {
+                return []
             }
             let startedAt = Double(sentence.beginTime ?? 0) / 1_000
             let endedAt = Double(sentence.endTime ?? sentence.beginTime ?? 0) / 1_000
             let id = String(sentenceID)
+            let rawStash = sentence.stash ?? output.stash
+
             if sentence.sentenceEnd == true {
-                return .final(providerSentenceID: id, text: text, startedAt: startedAt, endedAt: endedAt)
+                let finalText = (sentence.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                var events: [TranscriptEvent] = [
+                    .final(providerSentenceID: id, text: finalText, startedAt: startedAt, endedAt: endedAt)
+                ]
+                if let stashSentence = rawStash?.sentence,
+                   let stashText = stashSentence.text?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !stashText.isEmpty {
+                    let stashSentenceID: Int
+                    if let explicitID = stashSentence.sentenceID, explicitID != 0 {
+                        guard explicitID != sentenceID else { return events }
+                        stashSentenceID = explicitID
+                    } else {
+                        stashSentenceID = sentenceID + 1
+                    }
+                    let stashStartedAt = Double(
+                        stashSentence.beginTime ?? sentence.endTime ?? sentence.beginTime ?? 0
+                    ) / 1_000
+                    events.append(.partial(
+                        providerSentenceID: String(stashSentenceID),
+                        text: stashText,
+                        startedAt: stashStartedAt
+                    ))
+                }
+                return events
             }
-            return .partial(providerSentenceID: id, text: text, startedAt: startedAt)
+
+            let stashText = rawStash?.text ?? sentence.stashText ?? output.stashText
+            let combinedText = ((sentence.text ?? "") + (stashText ?? ""))
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !combinedText.isEmpty else {
+                return []
+            }
+            return [.partial(providerSentenceID: id, text: combinedText, startedAt: startedAt)]
         default:
-            return nil
+            return []
         }
     }
 
@@ -216,7 +256,8 @@ private struct RunTaskPayload: Encodable {
 private struct RunTaskParameters: Encodable {
     let format: String
     let sampleRate: Int
-    let semanticPunctuationEnabled: Bool
+    let punctuationPredictionEnabled: Bool
+    let semanticPunctuationEnabled: Bool?
     let maxSentenceSilence: Int
     let heartbeat: Bool
     let languageHints: [String]?
@@ -225,6 +266,7 @@ private struct RunTaskParameters: Encodable {
     enum CodingKeys: String, CodingKey {
         case format
         case sampleRate = "sample_rate"
+        case punctuationPredictionEnabled = "punctuation_prediction_enabled"
         case semanticPunctuationEnabled = "semantic_punctuation_enabled"
         case maxSentenceSilence = "max_sentence_silence"
         case heartbeat
@@ -267,6 +309,14 @@ private struct ServerPayload: Decodable {
 
 private struct ServerOutput: Decodable {
     let sentence: ServerSentence?
+    let stash: ServerStash?
+    let stashText: String?
+
+    enum CodingKeys: String, CodingKey {
+        case sentence
+        case stash
+        case stashText = "stash_text"
+    }
 }
 
 private struct ServerSentence: Decodable {
@@ -275,12 +325,60 @@ private struct ServerSentence: Decodable {
     let endTime: Int?
     let sentenceEnd: Bool?
     let sentenceID: Int?
+    let heartbeat: Bool?
+    let stash: ServerStash?
+    let stashText: String?
 
     enum CodingKeys: String, CodingKey {
         case text
         case beginTime = "begin_time"
         case endTime = "end_time"
         case sentenceEnd = "sentence_end"
+        case sentenceID = "sentence_id"
+        case heartbeat
+        case stash
+        case stashText = "stash_text"
+    }
+}
+
+private enum ServerStash: Decodable {
+    case text(String)
+    case sentence(ServerStashSentence)
+
+    init(from decoder: Decoder) throws {
+        if let container = try? decoder.singleValueContainer(),
+           let text = try? container.decode(String.self) {
+            self = .text(text)
+            return
+        }
+        self = .sentence(try ServerStashSentence(from: decoder))
+    }
+
+    var text: String? {
+        switch self {
+        case let .text(value): value
+        case let .sentence(sentence): sentence.text
+        }
+    }
+
+    var sentence: ServerStashSentence? {
+        switch self {
+        case .text: nil
+        case let .sentence(sentence): sentence
+        }
+    }
+}
+
+private struct ServerStashSentence: Decodable {
+    let text: String?
+    let beginTime: Int?
+    let endTime: Int?
+    let sentenceID: Int?
+
+    enum CodingKeys: String, CodingKey {
+        case text
+        case beginTime = "begin_time"
+        case endTime = "end_time"
         case sentenceID = "sentence_id"
     }
 }
