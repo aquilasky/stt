@@ -10,6 +10,13 @@ struct LocalActivityConfiguration: Equatable, Sendable {
     var stableNoiseHold: TimeInterval = 2
     var stableNoiseToleranceDB: Float = 2
     var maximumAdaptiveNoiseDBFS: Float = -35
+    var minimumSpeechBandRatioDB: Float = -9.5
+    var minimumUnvoicedZCR: Float = 0.08
+    var zeroCrossingDeadZone: Int16 = 12
+    var quietSpeechActivationRelaxationDB: Float = 7
+    var nonSpeechMinimumActivationDBFS: Float = -18
+    var minimumStatisticsWindow: TimeInterval = 1.4
+    var minimumStatisticsRiseMarginDB: Float = 3.5
 }
 
 enum AutoPauseOption: String, CaseIterable, Identifiable {
