@@ -75,7 +75,10 @@ final class AppState {
     @ObservationIgnored private var sessionGeneration = 0
     @ObservationIgnored private var speechCoordinator: SpeechSessionCoordinator?
     @ObservationIgnored private var hasFatalSpeechError = false
-    @ObservationIgnored private var transcriptStabilizer = TranscriptStabilizer()
+    @ObservationIgnored private var transcriptStabilizer = TranscriptStabilizer(enablesMicroIntroMerge: true)
+    @ObservationIgnored private var pendingMicroIntroTask: Task<Void, Never>?
+    @ObservationIgnored var microIntroPromotionDelay: Duration = .milliseconds(1_500)
+    @ObservationIgnored private var sessionAudioStartUptime: TimeInterval?
     @ObservationIgnored private var liveTranslationCoordinator: LiveTranslationCoordinator?
     @ObservationIgnored private var translatedSegmentIDs: Set<UUID> = []
     @ObservationIgnored private var inFlightTranslationIDs: Set<UUID> = []
@@ -325,6 +328,10 @@ final class AppState {
             targetLanguage: targetLanguage,
             glossary: glossary
         )
+        let startUptime = ProcessInfo.processInfo.systemUptime
+        sessionAudioStartUptime = startUptime
+        pendingMicroIntroTask?.cancel()
+        pendingMicroIntroTask = nil
         let timeline: SessionTimeline
         if isContinuationPrepared {
             activeSession?.context = context
@@ -334,15 +341,15 @@ final class AppState {
                 captionSegments[index].state = .translationFailed
             }
             timeline = SessionTimeline(
-                audioSessionStartedAt: ProcessInfo.processInfo.systemUptime,
+                audioSessionStartedAt: startUptime,
                 initialMappedTime: continuedSessionMinimumTimestamp
             )
             isContinuationPrepared = false
         } else {
             activeSession = LectureSession(context: context, provider: speechProvider)
-            timeline = SessionTimeline(audioSessionStartedAt: ProcessInfo.processInfo.systemUptime)
+            timeline = SessionTimeline(audioSessionStartedAt: startUptime)
             captionSegments = []
-            transcriptStabilizer = TranscriptStabilizer()
+            transcriptStabilizer = TranscriptStabilizer(enablesMicroIntroMerge: true)
             translatedSegmentIDs = []
             continuedSourceSessionIDs = []
         }
@@ -415,6 +422,8 @@ final class AppState {
         isStoppingSession = true
         defer { isStoppingSession = false }
 
+        pendingMicroIntroTask?.cancel()
+        pendingMicroIntroTask = nil
         audioCaptureController.stop()
         isInputActive = false
         inputLevelDBFS = -96
@@ -626,15 +635,27 @@ final class AppState {
             }
 
         case .beginProviderTask:
-            transcriptStabilizer.beginProviderTask()
+            let promoted = finalizeProviderTranscriptSynchronously()
+            if promoted && !isStoppingSession {
+                await persistPromotedTranscriptIfActive()
+            }
 
         case let .transcript(timelineEvent):
             guard phase != .completed, activeSession?.endedAt == nil else { return }
             let applyStarted = RecognitionDiagnostics.now
-            applyTranscriptUpdate(transcriptStabilizer.apply(timelineEvent))
+            let previousCommittedCount = captionSegments.reduce(into: 0) { count, segment in
+                if segment.state != .provisional { count += 1 }
+            }
+            applyTranscriptUpdate(transcriptStabilizer.apply(timelineEvent, at: currentSessionElapsedTime()))
             RecognitionDiagnostics.shared.record(.transcriptApplyMS, (RecognitionDiagnostics.now - applyStarted) * 1000)
+            updatePendingMicroIntroTimer()
             await syncLiveTranslationCoordinator()
+            let updatedCommittedCount = captionSegments.reduce(into: 0) { count, segment in
+                if segment.state != .provisional { count += 1 }
+            }
             if case .final = timelineEvent {
+                saveCurrentSession()
+            } else if updatedCommittedCount > previousCommittedCount {
                 saveCurrentSession()
             }
 
@@ -662,11 +683,62 @@ final class AppState {
 
     @discardableResult
     private func finalizeProviderTranscriptSynchronously() -> Bool {
+        pendingMicroIntroTask?.cancel()
+        pendingMicroIntroTask = nil
         let hadProvisional = transcriptStabilizer.segments.contains { $0.state == .provisional }
         let updated = transcriptStabilizer.finalizeProviderTask()
         guard hadProvisional else { return false }
         applyTranscriptUpdate(updated)
         return true
+    }
+
+    private func currentSessionElapsedTime() -> TimeInterval? {
+        guard let sessionAudioStartUptime else { return nil }
+        return max(0, ProcessInfo.processInfo.systemUptime - sessionAudioStartUptime)
+            + continuedSessionMinimumTimestamp
+    }
+
+    private func updatePendingMicroIntroTimer() {
+        pendingMicroIntroTask?.cancel()
+        pendingMicroIntroTask = nil
+        guard transcriptStabilizer.hasPendingMicroIntro,
+              !isStoppingSession,
+              phase != .completed,
+              activeSession?.endedAt == nil else {
+            return
+        }
+        let generation = sessionGeneration
+        let delay = microIntroPromotionDelay
+        pendingMicroIntroTask = Task { @MainActor [weak self] in
+            if delay > .zero {
+                do {
+                    try await Task.sleep(for: delay)
+                } catch {
+                    return
+                }
+            }
+            guard !Task.isCancelled else { return }
+            await self?.promoteExpiredPendingMicroIntro(generation: generation)
+        }
+    }
+
+    private func promoteExpiredPendingMicroIntro(generation: Int) async {
+        pendingMicroIntroTask = nil
+        guard sessionGeneration == generation,
+              !isStoppingSession,
+              phase != .completed,
+              activeSession?.endedAt == nil else {
+            return
+        }
+        guard transcriptStabilizer.promotePendingMicroIntro() else { return }
+        applyTranscriptUpdate(transcriptStabilizer.segments)
+        await syncLiveTranslationCoordinator()
+        guard sessionGeneration == generation,
+              phase != .completed,
+              activeSession?.endedAt == nil else {
+            return
+        }
+        saveCurrentSession()
     }
 
     private func persistPromotedTranscriptIfActive() async {
@@ -766,8 +838,10 @@ final class AppState {
         glossary = latestRecord.session.context.glossary
         speechProvider = latestRecord.session.provider
         activeSession = LectureSession(context: latestRecord.session.context, provider: latestRecord.session.provider)
+        pendingMicroIntroTask?.cancel()
+        pendingMicroIntroTask = nil
         captionSegments = normalizedSegments
-        transcriptStabilizer = TranscriptStabilizer(segments: normalizedSegments)
+        transcriptStabilizer = TranscriptStabilizer(segments: normalizedSegments, enablesMicroIntroMerge: true)
         translatedSegmentIDs = Set(
             normalizedSegments
                 .filter { $0.translatedText != nil }
