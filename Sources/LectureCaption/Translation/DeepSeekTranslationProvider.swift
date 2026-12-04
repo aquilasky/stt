@@ -164,7 +164,12 @@ extension DeepSeekTranslationProvider {
     static func localCredentialsBacked(
         settings: DeepSeekTranslationSettings = .init()
     ) -> DeepSeekTranslationProvider {
-        DeepSeekTranslationProvider(settings: settings, apiKeyLoader: {
+        #if DEBUG
+        if let fixture = DebugFixtureHarness.makeDeepSeekProvider(settings: settings) {
+            return fixture
+        }
+        #endif
+        return DeepSeekTranslationProvider(settings: settings, apiKeyLoader: {
             try LocalCredentialsStore.default.loadDeepSeekAPIKey()
         })
     }

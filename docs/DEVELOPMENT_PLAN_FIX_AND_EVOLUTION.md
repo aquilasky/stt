@@ -31,6 +31,7 @@
 | 顺序 | 目标版本 | 阶段 | GitHub Issue | 建议分支名 | 核心交付结果 |
 |---:|---|---|---|---|---|
 | 0 | `1.1.8+` | 当前收尾 | [#86](https://github.com/aquilasky/stt/issues/86)（PR [#87](https://github.com/aquilasky/stt/pull/87)） | `feature/86-listening-threshold` | 完成 MAN-114 真实麦克风验收并合并手动监听阈值 |
+| 0.5 | `1.1.8+` | Priority-0 自动化 E2E 基建 | [#96](https://github.com/aquilasky/stt/issues/96) | `test/96-debug-e2e-audio-harness` | `#if DEBUG` 静音 `AVAudioFile` 注入、脚本化 Mock 云端传输、隔离存储/偏好与全链路自动化 E2E 测试（优先于 #88 落地） |
 | 1 | `1.1.9` | 阶段一：缺陷清零 | [#88](https://github.com/aquilasky/stt/issues/88) | `fix/88-audio-delivery-coalescing` | 主线程繁忙时音频块保序合并零丢帧，排空尾帧并消除实时回调堆分配 |
 | 2 | `1.1.10` | 阶段一：缺陷清零 | [#89](https://github.com/aquilasky/stt/issues/89) | `fix/89-qwen31-stash-and-stabilizer` | 修复重复术语崩溃，补全 Qwen Audio 3.1 `stash`/`heartbeat`，清理 `.provisional` 僵尸段 |
 | 3 | `1.1.11` | 阶段一：缺陷清零 | [#83](https://github.com/aquilasky/stt/issues/83) | `fix/83-translation-timeout-and-drain` | 修复长句 8s 超时缺译、支持执行期动态上下文、失败态单句重试及停机优雅排空 |
@@ -44,6 +45,15 @@
 > **暂缓与独立评估项（不混入上述序列）**：
 > - [#82](https://github.com/aquilasky/stt/issues/82)（右上角按钮初始浅色外观问题）：低优先级 UI 外观项，待复现确认后独立处理。
 > - [#36](https://github.com/aquilasky/stt/issues/36)（主窗口整体交互重构）、[#5](https://github.com/aquilasky/stt/issues/5)（MiMo 分块 ASR）及系统音频内录：均在 `1.3.2` 之后独立评估立项。
+
+### 2.1 Step `0.5`（Priority-0）：全自动端到端测试基建（[#96](https://github.com/aquilasky/stt/issues/96)）
+
+- **定位**：提升为最高优先级并在 `#88` 之前优先落地，为后续 `1.1.9` ～ `1.3.2` 全部 Feature 提供零外放、零麦克风权限弹窗、零云端费用且不污染本机数据的端到端自动验证基础（同时服务 `swift test` 与隔离 Debug `.app` GUI 实测）。
+- **严格 `#if DEBUG` 边界**：全部调试注入逻辑收口于 `Sources/LectureCaption/App/DebugFixtureHarness.swift`（整文件 `#if DEBUG`），业务文件仅保留极简条件编译挂钩，Release 构建零代码与符号残留。
+- **核心能力**：
+  1. 隔离存储与偏好：`LECTURE_CAPTION_DEBUG_STORAGE_DIR` 与 `LECTURE_CAPTION_DEBUG_DEFAULTS_SUITE`；
+  2. 静音本地音频文件注入：`FileAudioCapture` 通过 `LECTURE_CAPTION_DEBUG_AUDIO_FILE`、`LECTURE_CAPTION_DEBUG_AUDIO_SPEED` 与 `LECTURE_CAPTION_DEBUG_TRAILING_SILENCE_SEC` 按帧节拍喂入 `AudioPipeline`；
+  3. 脚本化本地云端传输桩：`LECTURE_CAPTION_DEBUG_FIXTURE_SCRIPT` 驱动 `FixtureAliyunWebSocketTransport` 与 `FixtureDeepSeekHTTPTransport`，跑通生产级 `AliyunRealtimeSTTProvider`、`TranscriptStabilizer`、`TranslationQueue`、`DeepSeekTranslationProvider`、`LocalSessionHistoryStore` 与 `APIUsageStore`。
 
 ---
 

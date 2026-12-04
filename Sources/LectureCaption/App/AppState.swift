@@ -10,14 +10,8 @@ final class AppState {
     var courseName = ""
     var topic = ""
     var glossary: [GlossaryEntry] = []
-    var aliyunWorkspaceID = UserDefaults.standard.string(forKey: "aliyun-workspace-id") ?? ""
-    var aliyunRegion: AliyunRealtimeSettings.Region = {
-        guard let raw = UserDefaults.standard.string(forKey: "aliyun-region"),
-              let region = AliyunRealtimeSettings.Region(rawValue: raw) else {
-            return .singapore
-        }
-        return region
-    }()
+    var aliyunWorkspaceID: String
+    var aliyunRegion: AliyunRealtimeSettings.Region
     var aliyunAPIKey = ""
     var deepSeekAPIKey = ""
     var autoPauseInterval: TimeInterval? = 30
@@ -81,8 +75,24 @@ final class AppState {
     @ObservationIgnored private var continuedSessionMinimumTimestamp: TimeInterval = 0
     @ObservationIgnored private var continuedSourceSessionIDs: Set<UUID> = []
 
+    private static var defaultListeningPreferences: UserDefaults {
+        #if DEBUG
+        DebugFixtureHarness.defaultUserDefaults
+        #else
+        .standard
+        #endif
+    }
+
     init(sessionHistoryStore: LocalSessionHistoryStore = .default, apiUsageStore: APIUsageStore = APIUsageStore(),
-         listeningPreferences: UserDefaults = .standard) {
+         listeningPreferences: UserDefaults = AppState.defaultListeningPreferences) {
+        #if DEBUG
+        let workspaceDefaults = DebugFixtureHarness.isolatedDefaults ?? .standard
+        aliyunWorkspaceID = workspaceDefaults.string(forKey: "aliyun-workspace-id") ?? DebugFixtureHarness.defaultWorkspaceID
+        aliyunRegion = workspaceDefaults.string(forKey: "aliyun-region").flatMap(AliyunRealtimeSettings.Region.init(rawValue:)) ?? .singapore
+        #else
+        aliyunWorkspaceID = UserDefaults.standard.string(forKey: "aliyun-workspace-id") ?? ""
+        aliyunRegion = UserDefaults.standard.string(forKey: "aliyun-region").flatMap(AliyunRealtimeSettings.Region.init(rawValue:)) ?? .singapore
+        #endif
         self.listeningPreferences = listeningPreferences
         usesManualListeningThreshold = listeningPreferences.bool(forKey: "manual-listening-threshold-enabled")
         listeningThresholdDBFS = listeningPreferences.object(forKey: "listening-threshold-dbfs") as? Double ?? -45
@@ -394,8 +404,14 @@ final class AppState {
             phase = .monitoringLocal
             return
         }
+        #if DEBUG
+        let workspaceDefaults = DebugFixtureHarness.isolatedDefaults ?? .standard
+        workspaceDefaults.set(workspaceID, forKey: "aliyun-workspace-id")
+        workspaceDefaults.set(aliyunRegion.rawValue, forKey: "aliyun-region")
+        #else
         UserDefaults.standard.set(workspaceID, forKey: "aliyun-workspace-id")
         UserDefaults.standard.set(aliyunRegion.rawValue, forKey: "aliyun-region")
+        #endif
 
         let provider = AliyunRealtimeSTTProvider.keychainBacked(
             settings: AliyunRealtimeSettings(workspaceID: workspaceID, region: aliyunRegion),
@@ -790,6 +806,11 @@ final class AppState {
     }
 
     private var isDeepSeekTranslationDisabled: Bool {
+        #if DEBUG
+        if let fixtureEnabled = DebugFixtureHarness.isFixtureTranslationEnabled {
+            return !fixtureEnabled
+        }
+        #endif
         let enteredKey = deepSeekAPIKey.trimmingCharacters(in: .whitespacesAndNewlines)
         if !enteredKey.isEmpty { return false }
         return (try? LocalCredentialsStore.default.loadDeepSeekAPIKey())?.isEmpty != false

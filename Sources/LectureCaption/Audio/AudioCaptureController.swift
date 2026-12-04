@@ -1,3 +1,4 @@
+@preconcurrency import AVFoundation
 import Foundation
 
 final class AudioCaptureController: @unchecked Sendable {
@@ -6,7 +7,7 @@ final class AudioCaptureController: @unchecked Sendable {
     private let lock = NSLock()
     private var pipeline = AudioPipeline()
     private var generationGate = CaptureGenerationGate()
-    private var microphoneCapture: MicrophoneCapture?
+    private var activeCapture: (any AudioCaptureService)?
     private var pendingDelivery: PendingDelivery?
     private var isDeliveryScheduled = false
 
@@ -14,6 +15,28 @@ final class AudioCaptureController: @unchecked Sendable {
         // Resolve opt-in defaults before installing the real-time microphone callback.
         let diagnostics = RecognitionDiagnostics.shared
         let (generation, activePipeline) = prepareStart(manualThresholdDBFS: manualThresholdDBFS)
+        #if DEBUG
+        if let fileCapture = try DebugFixtureHarness.makeFileAudioCapture() {
+            install(fileCapture, for: generation)
+            let startUptime = ProcessInfo.processInfo.systemUptime
+            do {
+                try await fileCapture.start(shouldContinue: { [weak self] in
+                    self?.isCurrent(generation) == true
+                }) { [weak self] buffer, time in
+                    guard let self, self.isCurrent(generation) else { return }
+                    let timestamp = time.isSampleTimeValid && time.sampleRate > 0
+                        ? startUptime + (Double(time.sampleTime) / time.sampleRate)
+                        : ProcessInfo.processInfo.systemUptime
+                    self.processAndPublish(buffer, at: timestamp, pipeline: activePipeline, diagnostics: diagnostics, generation: generation, onOutput: onOutput)
+                }
+            } catch {
+                stop()
+                throw error
+            }
+            guard isCurrent(generation) else { fileCapture.stop(); return }
+            return
+        }
+        #endif
         let capture = MicrophoneCapture()
         install(capture, for: generation)
 
@@ -22,12 +45,7 @@ final class AudioCaptureController: @unchecked Sendable {
         }) { [weak self] buffer, _ in
             guard let self, self.isCurrent(generation) else { return }
             let timestamp = ProcessInfo.processInfo.systemUptime
-            guard let output = try? activePipeline.process(buffer: buffer, startedAt: timestamp) else {
-                diagnostics.record(.captureConversionFailures, 1)
-                return
-            }
-            diagnostics.record(.captureConversionMS, (RecognitionDiagnostics.now - timestamp) * 1000)
-            self.publish(AudioCaptureUpdate(output), generation: generation, to: onOutput)
+            self.processAndPublish(buffer, at: timestamp, pipeline: activePipeline, diagnostics: diagnostics, generation: generation, onOutput: onOutput)
         }
 
         guard isCurrent(generation) else {
@@ -37,13 +55,13 @@ final class AudioCaptureController: @unchecked Sendable {
     }
 
     func stop() {
-        let capture = lock.withLock { () -> MicrophoneCapture? in
+        let capture = lock.withLock { () -> (any AudioCaptureService)? in
             generationGate.invalidate()
             pendingDelivery = nil
             defer {
-                microphoneCapture = nil
+                activeCapture = nil
             }
-            return microphoneCapture
+            return activeCapture
         }
         capture?.stop()
         lock.withLock {
@@ -64,10 +82,27 @@ final class AudioCaptureController: @unchecked Sendable {
         }
     }
 
-    private func install(_ capture: MicrophoneCapture, for generation: Int) {
+    private func processAndPublish(
+        _ buffer: AVAudioPCMBuffer,
+        at timestamp: TimeInterval,
+        pipeline: AudioPipeline,
+        diagnostics: RecognitionDiagnostics,
+        generation: Int,
+        onOutput: @escaping OutputHandler
+    ) {
+        let conversionStarted = RecognitionDiagnostics.now
+        guard let output = try? pipeline.process(buffer: buffer, startedAt: timestamp) else {
+            diagnostics.record(.captureConversionFailures, 1)
+            return
+        }
+        diagnostics.record(.captureConversionMS, (RecognitionDiagnostics.now - conversionStarted) * 1000)
+        publish(AudioCaptureUpdate(output), generation: generation, to: onOutput)
+    }
+
+    private func install(_ capture: any AudioCaptureService, for generation: Int) {
         lock.withLock {
             guard generationGate.accepts(generation) else { return }
-            microphoneCapture = capture
+            activeCapture = capture
         }
     }
 

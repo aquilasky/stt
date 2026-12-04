@@ -24,6 +24,11 @@ enum ApplicationStorage {
     }
 
     static func applicationSupportDirectory(fileManager: FileManager = .default) -> URL {
+        #if DEBUG
+        if let overrideDirectory = DebugFixtureHarness.storageDirectoryOverride {
+            return overrideDirectory
+        }
+        #endif
         let baseDirectory = fileManager.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
         return baseDirectory.appendingPathComponent(directoryName, isDirectory: true)
