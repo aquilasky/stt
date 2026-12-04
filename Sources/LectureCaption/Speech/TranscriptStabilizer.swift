@@ -11,9 +11,25 @@ struct TranscriptStabilizer: Sendable {
         nextSequence = (segments.map(\.sequence).max() ?? -1) + 1
     }
 
-    mutating func beginProviderTask() {
+    @discardableResult
+    mutating func beginProviderTask() -> [CaptionSegment] {
+        finalizeProviderTask()
+    }
+
+    @discardableResult
+    mutating func finalizeProviderTask() -> [CaptionSegment] {
+        for index in segments.indices.reversed() where segments[index].state == .provisional {
+            if let text = normalized(segments[index].sourceText) {
+                segments[index].sourceText = text
+                segments[index].endedAt = max(segments[index].startedAt, segments[index].endedAt ?? segments[index].startedAt)
+                segments[index].state = .committed
+            } else {
+                segments.remove(at: index)
+            }
+        }
         provisionalIndexes.removeAll()
         committedProviderIDs.removeAll()
+        return segments
     }
 
     mutating func apply(_ event: TranscriptEvent) -> [CaptionSegment] {
@@ -47,7 +63,14 @@ struct TranscriptStabilizer: Sendable {
     }
 
     private mutating func applyFinal(id: String, text: String, startedAt: TimeInterval, endedAt: TimeInterval) {
-        guard let text = normalized(text), !committedProviderIDs.contains(id) else { return }
+        guard !committedProviderIDs.contains(id) else { return }
+        guard let text = normalized(text) else {
+            if let index = provisionalIndexes.removeValue(forKey: id), segments.indices.contains(index) {
+                removeSegment(at: index)
+            }
+            committedProviderIDs.insert(id)
+            return
+        }
         if let index = provisionalIndexes.removeValue(forKey: id), segments.indices.contains(index) {
             segments[index].sourceText = text
             segments[index].endedAt = max(segments[index].startedAt, endedAt)
@@ -63,6 +86,13 @@ struct TranscriptStabilizer: Sendable {
             nextSequence += 1
         }
         committedProviderIDs.insert(id)
+    }
+
+    private mutating func removeSegment(at removedIndex: Int) {
+        segments.remove(at: removedIndex)
+        for (key, index) in provisionalIndexes where index > removedIndex {
+            provisionalIndexes[key] = index - 1
+        }
     }
 
     private func normalized(_ text: String) -> String? {

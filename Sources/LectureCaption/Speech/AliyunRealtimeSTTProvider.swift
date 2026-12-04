@@ -211,29 +211,43 @@ actor AliyunRealtimeSTTProvider: SpeechRecognitionProvider {
             while !Task.isCancelled {
                 let text = try await transport.receive()
                 let received = RecognitionDiagnostics.now
-                guard let event = try AliyunRealtimeProtocol.parseServerEvent(text, expectedTaskID: taskID) else {
+                let events = try AliyunRealtimeProtocol.parseServerEvents(text, expectedTaskID: taskID)
+                guard !events.isEmpty else {
                     continue
                 }
                 RecognitionDiagnostics.shared.record(.asrDecodeMS, (RecognitionDiagnostics.now - received) * 1000)
-                if case .ready = event {
-                    if let startTime { RecognitionDiagnostics.shared.record(.taskReadyMS, (received - startTime) * 1000) }
-                    isReady = true
+                let hasTranscriptEvent = events.contains { event in
+                    switch event {
+                    case .partial, .final: true
+                    default: false
+                    }
                 }
-                switch event {
-                case .partial, .final:
+                if hasTranscriptEvent {
                     if let previous = lastResultTime ?? startTime {
                         RecognitionDiagnostics.shared.record(.asrEventGapMS, (received - previous) * 1000)
                     }
                     lastResultTime = received
-                default: break
                 }
-                eventChannel.yield(event)
+                var terminalEvent: TranscriptEvent?
+                for event in events {
+                    if case .ready = event {
+                        if let startTime { RecognitionDiagnostics.shared.record(.taskReadyMS, (received - startTime) * 1000) }
+                        isReady = true
+                    }
+                    eventChannel.yield(event)
+                    switch event {
+                    case .finished, .failed:
+                        terminalEvent = event
+                    default:
+                        break
+                    }
+                }
                 if RecognitionDiagnostics.shared.isEnabled {
                     Task { @MainActor in
                         RecognitionDiagnostics.shared.record(.mainActorSchedulingMS, (RecognitionDiagnostics.now - received) * 1000)
                     }
                 }
-                switch event {
+                switch terminalEvent {
                 case .finished:
                     await reset(closeTransport: true, finishStreamWith: nil)
                     return

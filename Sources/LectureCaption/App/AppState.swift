@@ -304,6 +304,7 @@ final class AppState {
         sessionGeneration += 1
         audioCaptureController.stop()
         requestProviderFinish()
+        finalizeProviderTranscriptSynchronously()
         let translationQueue = translationQueue
         Task { await translationQueue?.cancelAll() }
         self.translationQueue = nil
@@ -469,6 +470,7 @@ final class AppState {
             providerIsReady = true
             drainProviderAudio()
         case .partial, .final:
+            guard phase != .completed, activeSession?.endedAt == nil else { return }
             guard let timelineEvent = mapToSessionTimeline(event) else { return }
             let applyStarted = RecognitionDiagnostics.now
             applyTranscriptUpdate(transcriptStabilizer.apply(timelineEvent))
@@ -480,10 +482,20 @@ final class AppState {
         case let .failed(code, message):
             captureError = AliyunServerError(code: code, message: message).localizedDescription
             discardPendingProviderRestart()
+            let promoted = finalizeProviderTranscriptSynchronously()
             await clearProvider(provider)
-            phase = .monitoringLocal
+            if promoted {
+                await persistPromotedTranscriptIfActive()
+            }
+            if phase != .completed && phase != .manuallyPaused {
+                phase = .monitoringLocal
+            }
         case .finished:
+            let promoted = finalizeProviderTranscriptSynchronously()
             await clearProvider(provider)
+            if promoted {
+                await persistPromotedTranscriptIfActive()
+            }
             if phase != .completed && phase != .manuallyPaused {
                 phase = .monitoringLocal
             }
@@ -500,10 +512,30 @@ final class AppState {
         guard self.provider === provider else { return }
         captureError = error.localizedDescription
         discardPendingProviderRestart()
+        let promoted = finalizeProviderTranscriptSynchronously()
         await clearProvider(provider)
+        if promoted {
+            await persistPromotedTranscriptIfActive()
+        }
         if phase != .completed && phase != .manuallyPaused {
             phase = .monitoringLocal
         }
+    }
+
+    @discardableResult
+    private func finalizeProviderTranscriptSynchronously() -> Bool {
+        let hadProvisional = transcriptStabilizer.segments.contains { $0.state == .provisional }
+        let updated = transcriptStabilizer.finalizeProviderTask()
+        guard hadProvisional else { return false }
+        applyTranscriptUpdate(updated)
+        return true
+    }
+
+    private func persistPromotedTranscriptIfActive() async {
+        guard phase != .completed, activeSession?.endedAt == nil else { return }
+        await enqueueCommittedSegmentsForTranslation()
+        guard phase != .completed, activeSession?.endedAt == nil else { return }
+        saveCurrentSession()
     }
 
     private func requestProviderFinish() {

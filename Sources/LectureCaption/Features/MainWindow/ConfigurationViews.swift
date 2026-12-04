@@ -139,17 +139,65 @@ struct CourseConfigurationView: View {
                         TextField("原文", text: $newTerm)
                         TextField("译文", text: $newTranslation)
                         Button("添加", systemImage: "plus") {
-                            let source = newTerm.trimmingCharacters(in: .whitespacesAndNewlines)
-                            let target = newTranslation.trimmingCharacters(in: .whitespacesAndNewlines)
-                            guard !source.isEmpty, !target.isEmpty else { return }
-                            appState.glossary.append(GlossaryEntry(source: source, target: target))
+                            guard Self.appendGlossaryEntry(
+                                source: newTerm,
+                                target: newTranslation,
+                                to: &appState.glossary
+                            ) else { return }
                             newTerm = ""
                             newTranslation = ""
                         }
                         .labelStyle(.iconOnly)
+                        .help("添加术语")
+                        .accessibilityLabel("添加术语")
+                        .accessibilityIdentifier("glossary-add-button")
+                        .disabled(trimmedNewTerm.isEmpty || trimmedNewTranslation.isEmpty || isDuplicateNewTerm)
+                    }
+
+                    if isDuplicateNewTerm {
+                        Text("该原文术语已存在，请直接修改上方词条。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                     }
                 }
             }
         }
+    }
+
+    private var trimmedNewTerm: String {
+        newTerm.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var trimmedNewTranslation: String {
+        newTranslation.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var isDuplicateNewTerm: Bool {
+        Self.containsDuplicateSource(trimmedNewTerm, in: appState.glossary)
+    }
+
+    static func containsDuplicateSource(_ source: String, in glossary: [GlossaryEntry]) -> Bool {
+        let trimmed = source.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        return glossary.contains {
+            $0.source.trimmingCharacters(in: .whitespacesAndNewlines) == trimmed
+        }
+    }
+
+    @discardableResult
+    static func appendGlossaryEntry(
+        source: String,
+        target: String,
+        to glossary: inout [GlossaryEntry]
+    ) -> Bool {
+        let trimmedSource = source.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedTarget = target.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedSource.isEmpty,
+              !trimmedTarget.isEmpty,
+              !containsDuplicateSource(trimmedSource, in: glossary) else {
+            return false
+        }
+        glossary.append(GlossaryEntry(source: trimmedSource, target: trimmedTarget))
+        return true
     }
 }
