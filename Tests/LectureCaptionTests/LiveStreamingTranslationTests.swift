@@ -352,6 +352,68 @@ struct LiveStreamingTranslationTests {
         #expect(await collector.events.contains(.finalTranslated(segmentID: segmentID, text: "正式译文：Confirmed final text.")))
     }
 
+    @Test func nonCancelledCancellationErrorDuringFinalEmitsFinalFailedAndNeverSticksTranslating() async throws {
+        let context = defaultContextSnapshot()
+
+        // Case 1: Direct final stream receives a transport-thrown CancellationError while task is NOT cancelled.
+        let directProvider = GateControlledStreamingProvider(outcomes: [
+            .failure(CancellationError())
+        ])
+        let directCollector = LiveEventCollector()
+        let directCoordinator = LiveTranslationCoordinator(
+            provider: directProvider,
+            partialDebounceInterval: .milliseconds(10),
+            onEvent: { event in
+                await directCollector.append(event)
+            }
+        )
+        let segDirect = UUID()
+        _ = await directCoordinator.observe(
+            segments: [CaptionSegment(id: segDirect, sequence: 0, sourceText: "Direct transport cancel.", startedAt: 0, endedAt: 1, state: .committed)],
+            context: context
+        )
+        try await waitUntilAsync(timeout: .seconds(2), description: "direct final started") {
+            await directProvider.startedCount == 1
+        }
+        await directProvider.releaseNext()
+        #expect(await directCoordinator.drain(timeout: .seconds(2)))
+        #expect(await directCollector.events.contains(.finalFailed(segmentID: segDirect)))
+
+        // Case 2: Adopted in-flight stream receives a transport-thrown CancellationError while not cancelled ->
+        // falls back once to authoritative final, and if that also throws CancellationError, emits `.finalFailed`.
+        let adoptedProvider = GateControlledStreamingProvider(outcomes: [
+            .failure(CancellationError()),
+            .failure(CancellationError())
+        ])
+        let adoptedCollector = LiveEventCollector()
+        let adoptedCoordinator = LiveTranslationCoordinator(
+            provider: adoptedProvider,
+            partialDebounceInterval: .milliseconds(10),
+            onEvent: { event in
+                await adoptedCollector.append(event)
+            }
+        )
+        let segAdopted = UUID()
+        _ = await adoptedCoordinator.observe(
+            segments: [CaptionSegment(id: segAdopted, sequence: 0, sourceText: "Adopted transport cancel.", startedAt: 0, state: .provisional)],
+            context: context
+        )
+        try await waitUntilAsync(timeout: .seconds(2), description: "adopted partial started") {
+            await adoptedProvider.startedCount == 1
+        }
+        _ = await adoptedCoordinator.observe(
+            segments: [CaptionSegment(id: segAdopted, sequence: 0, sourceText: "Adopted transport cancel.", startedAt: 0, endedAt: 1, state: .committed)],
+            context: context
+        )
+        await adoptedProvider.releaseNext()
+        try await waitUntilAsync(timeout: .seconds(2), description: "adopted fallback started") {
+            await adoptedProvider.startedCount == 2
+        }
+        await adoptedProvider.releaseNext()
+        #expect(await adoptedCoordinator.drain(timeout: .seconds(2)))
+        #expect(await adoptedCollector.events.contains(.finalFailed(segmentID: segAdopted)))
+    }
+
     @Test func deepSeekSSEStreamingParsesChunksThrottlesUIAndSkipsUsageOnCancel() async throws {
         let chunks = ["今", "天", "我", "们", "学", "习", "梯", "度", "下", "降", "。"]
         let usage = DeepSeekTokenUsage(

@@ -488,7 +488,7 @@ actor LiveTranslationCoordinator {
                 let fallbackContext = tracker.adoptedFinalContext
                 tracker.adoptedFinalRevision = nil
                 tracker.adoptedFinalContext = nil
-                if error is CancellationError || Task.isCancelled {
+                if Task.isCancelled {
                     tracker.isFinalQueuedOrRunning = false
                     trackers[segmentID] = tracker
                     notifyDrainWaitersIfIdle()
@@ -598,9 +598,7 @@ actor LiveTranslationCoordinator {
                 }
                 failedTracker.isFinalQueuedOrRunning = false
                 trackers[item.segmentID] = failedTracker
-                if !(error is CancellationError) {
-                    await onEvent?(.finalFailed(segmentID: item.segmentID))
-                }
+                await onEvent?(.finalFailed(segmentID: item.segmentID))
             }
         }
     }

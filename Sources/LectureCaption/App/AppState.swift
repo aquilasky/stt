@@ -109,6 +109,19 @@ final class AppState {
         #endif
     }
 
+    convenience init() {
+        self.init(
+            sessionHistoryStore: .default,
+            apiUsageStore: APIUsageStore(),
+            listeningPreferences: AppState.defaultListeningPreferences,
+            credentialsStore: .default,
+            translationProvider: nil,
+            partialTranslationDebounce: .milliseconds(220),
+            stopASRDrainTimeout: .milliseconds(2_500),
+            stopTranslationDrainTimeout: .seconds(4)
+        )
+    }
+
     init(
         sessionHistoryStore: LocalSessionHistoryStore = .default,
         apiUsageStore: APIUsageStore = APIUsageStore(),
