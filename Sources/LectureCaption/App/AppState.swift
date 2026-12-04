@@ -510,7 +510,11 @@ final class AppState {
         guard provider != nil else { return }
         guard !isFinishingProvider else { return }
         isFinishingProvider = true
-        drainProviderAudio()
+        if let tailChunk = audioCaptureController.flushPendingChunk(), !tailChunk.data.isEmpty {
+            enqueueProviderAudio([tailChunk])
+        } else {
+            drainProviderAudio()
+        }
     }
 
     private func clearProvider(_ provider: AliyunRealtimeSTTProvider) async {

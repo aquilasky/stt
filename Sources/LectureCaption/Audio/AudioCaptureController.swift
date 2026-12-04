@@ -9,6 +9,7 @@ final class AudioCaptureController: @unchecked Sendable {
     private var generationGate = CaptureGenerationGate()
     private var activeCapture: (any AudioCaptureService)?
     private var pendingDelivery: PendingDelivery?
+    private var flushedTailChunk: PCM16Frame?
     private var isDeliveryScheduled = false
 
     func startMicrophone(manualThresholdDBFS: Float? = nil, onOutput: @escaping OutputHandler) async throws {
@@ -57,29 +58,51 @@ final class AudioCaptureController: @unchecked Sendable {
     }
 
     func stop() {
-        let capture = lock.withLock { () -> (any AudioCaptureService)? in
+        let (capture, activePipeline) = lock.withLock { () -> ((any AudioCaptureService)?, AudioPipeline) in
             generationGate.invalidate()
             pendingDelivery = nil
+            flushedTailChunk = nil
             defer {
                 activeCapture = nil
             }
-            return activeCapture
+            return (activeCapture, pipeline)
         }
         capture?.stop()
+        let tail = activePipeline.flush()
         lock.withLock {
-            _ = pipeline.flush()
+            if self.pipeline === activePipeline {
+                flushedTailChunk = tail
+            }
         }
+    }
+
+    func flushPendingChunk() -> PCM16Frame? {
+        let (cachedTail, activePipeline) = lock.withLock { () -> (PCM16Frame?, AudioPipeline?) in
+            if let tail = flushedTailChunk {
+                flushedTailChunk = nil
+                return (tail, nil)
+            }
+            return (nil, pipeline)
+        }
+        if let cachedTail {
+            return cachedTail.data.isEmpty ? nil : cachedTail
+        }
+        guard let flushed = activePipeline?.flush(), !flushed.data.isEmpty else {
+            return nil
+        }
+        return flushed
     }
 
     func setManualThreshold(_ threshold: Float?) {
         lock.withLock { pipeline.setManualThreshold(threshold) }
     }
 
-    private func prepareStart(manualThresholdDBFS: Float?) -> (generation: Int, pipeline: AudioPipeline) {
+    func prepareStart(manualThresholdDBFS: Float?) -> (generation: Int, pipeline: AudioPipeline) {
         lock.withLock {
             let generation = generationGate.begin()
             pipeline = AudioPipeline(manualThresholdDBFS: manualThresholdDBFS)
             pendingDelivery = nil
+            flushedTailChunk = nil
             return (generation, pipeline)
         }
     }
@@ -93,7 +116,12 @@ final class AudioCaptureController: @unchecked Sendable {
         onOutput: @escaping OutputHandler
     ) {
         let conversionStarted = RecognitionDiagnostics.now
-        guard let output = try? pipeline.process(buffer: buffer, startedAt: timestamp) else {
+        let includePreRollWhenActive = hasPendingActivation(for: generation)
+        guard let output = try? pipeline.process(
+            buffer: buffer,
+            startedAt: timestamp,
+            includePreRollWhenActive: includePreRollWhenActive
+        ) else {
             diagnostics.record(.captureConversionFailures, 1)
             return
         }
@@ -112,22 +140,43 @@ final class AudioCaptureController: @unchecked Sendable {
         lock.withLock { generationGate.accepts(generation) }
     }
 
-    private func publish(
+    private func hasPendingActivation(for generation: Int) -> Bool {
+        lock.withLock {
+            guard generationGate.accepts(generation),
+                  let pendingDelivery,
+                  pendingDelivery.generation == generation else {
+                return false
+            }
+            return pendingDelivery.update.activityEvent == .started
+        }
+    }
+
+    func publish(
         _ update: AudioCaptureUpdate,
         generation: Int,
         to handler: @escaping OutputHandler
     ) {
-        let (shouldSchedule, overwritten) = lock.withLock { () -> (Bool, Bool) in
+        let (shouldSchedule, coalesced) = lock.withLock { () -> (Bool, Bool) in
             guard generationGate.accepts(generation) else { return (false, false) }
-            let overwritten = pendingDelivery != nil
-            let scheduledAt = pendingDelivery?.publishedAt ?? RecognitionDiagnostics.now
-            pendingDelivery = PendingDelivery(generation: generation, update: update, handler: handler, publishedAt: scheduledAt)
-            guard !isDeliveryScheduled else { return (false, overwritten) }
+            let mergedUpdate: AudioCaptureUpdate
+            let coalesced: Bool
+            let scheduledAt: TimeInterval
+            if let existing = pendingDelivery, existing.generation == generation {
+                mergedUpdate = existing.update.merging(update)
+                coalesced = true
+                scheduledAt = existing.publishedAt
+            } else {
+                mergedUpdate = update
+                coalesced = false
+                scheduledAt = RecognitionDiagnostics.now
+            }
+            pendingDelivery = PendingDelivery(generation: generation, update: mergedUpdate, handler: handler, publishedAt: scheduledAt)
+            guard !isDeliveryScheduled else { return (false, coalesced) }
             isDeliveryScheduled = true
-            return (true, overwritten)
+            return (true, coalesced)
         }
 
-        if overwritten { RecognitionDiagnostics.shared.record(.captureOverwrittenBatches, 1) }
+        if coalesced { RecognitionDiagnostics.shared.record(.captureOverwrittenBatches, 1) }
 
         guard shouldSchedule else { return }
         Task { @MainActor [weak self] in
@@ -165,6 +214,22 @@ struct AudioCaptureUpdate: Sendable {
     let chunks: [PCM16Frame]
     let endedAt: TimeInterval
 
+    init(
+        levelDBFS: Float,
+        isInputActive: Bool,
+        activityEvent: LocalActivityEvent,
+        preRollData: Data?,
+        chunks: [PCM16Frame],
+        endedAt: TimeInterval
+    ) {
+        self.levelDBFS = levelDBFS
+        self.isInputActive = isInputActive
+        self.activityEvent = activityEvent
+        self.preRollData = preRollData
+        self.chunks = chunks
+        self.endedAt = endedAt
+    }
+
     init(_ output: AudioPipelineOutput) {
         levelDBFS = output.levelDBFS
         isInputActive = output.isInputActive
@@ -172,5 +237,26 @@ struct AudioCaptureUpdate: Sendable {
         preRollData = output.preRollData
         chunks = output.chunks
         endedAt = output.endedAt
+    }
+
+    func merging(_ incoming: AudioCaptureUpdate) -> AudioCaptureUpdate {
+        let mergedEvent = incoming.activityEvent == .none ? activityEvent : incoming.activityEvent
+        let mergedPreRollData: Data?
+        if let incomingPreRoll = incoming.preRollData {
+            mergedPreRollData = incomingPreRoll
+        } else if incoming.isInputActive, mergedEvent == .started {
+            mergedPreRollData = preRollData
+        } else {
+            mergedPreRollData = nil
+        }
+
+        return AudioCaptureUpdate(
+            levelDBFS: incoming.levelDBFS,
+            isInputActive: incoming.isInputActive,
+            activityEvent: mergedEvent,
+            preRollData: mergedPreRollData,
+            chunks: chunks + incoming.chunks,
+            endedAt: incoming.endedAt
+        )
     }
 }
