@@ -2,15 +2,15 @@
 
 LectureCaption 是一款面向课堂和网课的 macOS 实时双语字幕应用。它从默认麦克风采集音频，通过阿里云百炼实时 ASR 显示原文，并可使用 DeepSeek `deepseek-v4-flash` 生成中文译文。
 
-当前版本为 `1.3.2`，支持 macOS 14 及以上版本，仅构建和测试 Apple Silicon (`arm64`)。
+当前版本为 `1.3.3`，支持 macOS 14 及以上版本，仅构建和测试 Apple Silicon (`arm64`)。
 
 ## 功能
 
 - 麦克风实时采集和输入音量显示，主线程繁忙时保序合并音频块并排空尾帧。
 - 阿里云 `qwen-audio-3.1-asr-flash-streaming` partial/final 原文识别（支持 `stash` 增量与 `heartbeat` 过滤）。
 - 后台 `SpeechSessionCoordinator` 协调器（脱离主线程）、弱网 WebSocket 超时/心跳看门狗、45 秒纯内存 `SampleRingBuffer` 阶梯退避 + `NWPathMonitor` 0ms 唤醒重连 ~4x 补发与边界去重（`1.3.0`）。
-- 面向课堂长难句的自适应 `SmartSegmenter` 软/硬上限自然边界切分与 1.5 秒微短引子合并（`1.3.1`）。
-- DeepSeek `deepseek-v4-flash` 低延迟 SSE 流式 partial 预翻译、单调 `revision` 淘汰、草稿提升、零跳动字幕渲染、执行期动态上下文、单句失败重试与停机优雅排空（`1.1.11` / `1.2.0`）。
+- 面向课堂长难句与连续多句的自适应 `SmartSegmenter`：区分 Qwen 3.1 稳定前缀（`sentence.text`）与预测尾巴（`stash`），支持稳定句末自动切段、320 ms 句末短停顿自动定稿、软/硬上限自然边界切分与 1.5 秒微短引子合并（`1.3.1` / `1.3.3`）。
+- DeepSeek `deepseek-v4-flash` 定稿驱动单次 SSE 流式翻译（`100 ms` UI 节流、零 `.provisional` 预译请求与零回退 `…` 闪烁、零跳动字幕渲染、执行期动态上下文、单句失败重试与停机优雅排空，`1.1.11` / `1.2.0` / `1.3.3`）。
 - 本地输入活动检测（语音频带能量比 + ZCR + 滑动最小统计量防低音量底噪自锁，支持手动监听阈值 `-75～-20 dBFS`），静音后停止云端 ASR，重新说话时带 800 ms 预滚自动恢复。
 - 原生 `SQLite3` WAL 增量持久化（`Sessions.sqlite`，兼容既有 `Sessions.json` 一次性只读导入）、跨课堂 FTS5/安全子串全文检索、已定稿字幕双击/点击校对编辑（`已校对` 标记与防覆盖门禁）及结构化 TXT / JSON / Markdown 双语导出（`1.3.2`）。
 - 完整字幕滚动查看、智能跟随、字号调整、句级时间戳显示开关、主窗口原生全屏、防止系统自动息屏，以及从一条或多条历史记录继续录制。
@@ -77,7 +77,7 @@ Workspace ID、API Key 和地域必须属于同一个百炼业务空间。应用
 2. 在工具栏的“API 配置 -> DeepSeek 翻译”中填写 API Key。
 3. 从未保存 DeepSeek Key 时，输入框留空即可只识别和保存原文。
 
-当前客户端直接请求 `https://api.deepseek.com/chat/completions`，模型固定为 `deepseek-v4-flash`（支持 SSE 流式 partial 预翻译与 final 权威译文）。翻译请求只包含字幕、课程上下文和术语表，不包含音频。
+当前客户端直接请求 `https://api.deepseek.com/chat/completions`，模型固定为 `deepseek-v4-flash`（定稿驱动单次 SSE 流式翻译，零半句重复请求）。翻译请求只包含字幕、课程上下文和术语表，不包含音频。
 
 “API 配置 -> DeepSeek 翻译”会显示非敏感的密钥状态（`已保存` / `未配置`，从不回显任何密文字符）。保存过 DeepSeek Key 后，输入框留空表示继续使用本地已保存值；如需切回仅显示原文，可直接点击“清除已保存 Key（仅显示原文）”按钮，安全移除 `LocalCredentials.json` 中的 `deepseek_api_key` 并保留阿里云 Key。
 
@@ -112,8 +112,8 @@ Workspace ID、API Key 和地域必须属于同一个百炼业务空间。应用
 2. 打开“课程配置”，按需填写课程名称、主题、语言和术语表。
 3. 点击工具栏“开始”。首次使用时在 macOS 权限弹窗中允许麦克风访问。
 4. 对默认系统麦克风说话。应用先进行本地输入检测，检测到声音后才建立阿里云 ASR 任务：
-   - 较浅文字是仍在变化的临时原文；配置 DeepSeek 后，稳定约 220 ms 的临时原文会提前显示流式译文草稿（仅内存态，不入库），定稿一致时直接提升。
-   - 确认后的原文不再变化，并增量写入本地 `Sessions.sqlite`；单句翻译失败时会显示“翻译失败”及“重试”按钮。
+   - 较浅文字是仍在变化的临时原文（不发起翻译请求）；遇到稳定句末且出现后续新词、句末稳定停顿满 320 ms 或到达长句上限时即平滑定稿。
+   - 确认后的原文不再变化，随即启动单次权威 SSE 流式翻译（首字前仅显示一次呼吸 `…` 占位，随后单向生长直至定稿，绝不中途清空回 `…`），并增量写入本地 `Sessions.sqlite`；单句翻译失败时会显示“翻译失败”及“重试”按钮。
 5. 使用“暂停”停止当前云端任务；点击“继续”后，本地检测恢复，并在检测到声音时重新连接。
 6. 使用主窗口的字号减小/增大按钮调整字幕大小。
 7. 启用“悬浮字幕”后，可拖动和调整浮窗尺寸。鼠标移入浮窗可调整字号、显示模式、背景不透明度或关闭浮窗。
@@ -324,7 +324,7 @@ shasum -a 256 Release/LectureCaption.zip Release/LectureCaption.dmg
 - [1.1.0 开发计划](docs/DEVELOPMENT_PLAN_1.1.md)
 - [1.1.x 开发计划](docs/DEVELOPMENT_PLAN_1.1_X.md)
 - [1.2.0 开发计划](docs/DEVELOPMENT_PLAN_1.2.md)
-- [1.1.9 ～ 1.3.2 缺陷修复与架构演进计划](docs/DEVELOPMENT_PLAN_FIX_AND_EVOLUTION.md)
+- [1.1.9 ～ 1.3.3 缺陷修复与架构演进计划](docs/DEVELOPMENT_PLAN_FIX_AND_EVOLUTION.md)
 - [MVP 架构与实现说明](docs/MVP_DEVELOPMENT.md)
 - [版本控制与 Pull Request 规范](docs/VERSION_CONTROL.md)
 - [手工测试清单](docs/MANUAL_TEST_CHECKLIST.md)

@@ -383,7 +383,6 @@ struct SmartSegmenterTests {
 
         try await DebugFixtureHarness.withEnvironment(env) {
             let appState = AppState(
-                partialTranslationDebounce: .milliseconds(30),
                 stopASRDrainTimeout: .seconds(2),
                 stopTranslationDrainTimeout: .seconds(2)
             )
@@ -411,6 +410,425 @@ struct SmartSegmenterTests {
             let saved = try #require(LocalSessionHistoryStore(fileURL: sessionsURL).load().first)
             #expect(saved.segments.count == 4)
             #expect(saved.segments.allSatisfy { $0.state == .completed })
+        }
+    }
+
+    @Test func ruleA1MultiSentenceSingleIDAutoSplitsWithUnlimitedSplitsAndRemapImmunity() {
+        var stabilizer = TranscriptStabilizer(enablesMicroIntroMerge: true)
+
+        // Sentence 1 completes in stablePrefixText while sentence 2 begins in same sentence_id "1".
+        _ = stabilizer.apply(
+            .partial(
+                providerSentenceID: "1",
+                text: "Today we study gradient descent. Next we check convergence",
+                startedAt: 0.0,
+                stablePrefixText: "Today we study gradient descent. Next"
+            ),
+            at: 2.2
+        )
+        #expect(stabilizer.segments.count == 2)
+        #expect(stabilizer.segments[0].state == .committed)
+        #expect(stabilizer.segments[0].sourceText == "Today we study gradient descent.")
+        #expect(stabilizer.segments[1].state == .provisional)
+        #expect(stabilizer.segments[1].sourceText == "Next we check convergence")
+
+        // Regression test against historical GPT Option B `hasPrefix` bug:
+        // ASR tweaks punctuation and capitalization in ALREADY-committed sentence 1 AND adds sentence 2 + 3!
+        _ = stabilizer.apply(
+            .partial(
+                providerSentenceID: "1",
+                text: "Today, we study Gradient Descent! Next we check convergence rates. Finally we tune learning rates",
+                startedAt: 0.0,
+                stablePrefixText: "Today, we study Gradient Descent! Next we check convergence rates. Finally"
+            ),
+            at: 4.8
+        )
+        #expect(stabilizer.segments.count == 3)
+        #expect(stabilizer.segments[0].state == .committed)
+        #expect(stabilizer.segments[0].sourceText == "Today we study gradient descent.")
+        #expect(stabilizer.segments[1].state == .committed)
+        #expect(stabilizer.segments[1].sourceText == "Next we check convergence rates.")
+        #expect(stabilizer.segments[2].state == .provisional)
+        #expect(stabilizer.segments[2].sourceText == "Finally we tune learning rates")
+
+        // ASR revises sentence 2 punctuation in final -> commits ONLY sentence 3 with zero duplication!
+        _ = stabilizer.apply(
+            .final(
+                providerSentenceID: "1",
+                text: "Today, we study Gradient Descent! Next, we check convergence rates. Finally we tune learning rates carefully.",
+                startedAt: 0.0,
+                endedAt: 6.5
+            ),
+            at: 6.5
+        )
+        #expect(stabilizer.segments.count == 3)
+        #expect(stabilizer.segments.allSatisfy { $0.state == .committed })
+        #expect(stabilizer.segments.map(\.sourceText) == [
+            "Today we study gradient descent.",
+            "Next we check convergence rates.",
+            "Finally we tune learning rates carefully."
+        ])
+    }
+
+    @Test func ruleA1HandlesChineseQuestionsTinyFragmentsAndSpeculativeStashThresholds() {
+        // Chinese multi-sentence split inside single sentence_id.
+        var zhStabilizer = TranscriptStabilizer(enablesMicroIntroMerge: true)
+        _ = zhStabilizer.apply(
+            .partial(
+                providerSentenceID: "zh1",
+                text: "今天我们学习梯度下降算法。接下来看收敛性证明",
+                startedAt: 0.0,
+                stablePrefixText: "今天我们学习梯度下降算法。接"
+            ),
+            at: 2.0
+        )
+        #expect(zhStabilizer.segments.count == 2)
+        #expect(zhStabilizer.segments[0].state == .committed)
+        #expect(zhStabilizer.segments[0].sourceText == "今天我们学习梯度下降算法。")
+        #expect(zhStabilizer.segments[1].state == .provisional)
+        #expect(zhStabilizer.segments[1].sourceText == "接下来看收敛性证明")
+
+        // Short question mark ("Why?") qualifies; tiny declarative fragment ("Yes.") does not split standalone.
+        var fragStabilizer = TranscriptStabilizer(enablesMicroIntroMerge: true)
+        _ = fragStabilizer.apply(
+            .partial(
+                providerSentenceID: "f1",
+                text: "Yes. Today we study gradient descent. Next topic",
+                startedAt: 0.0,
+                stablePrefixText: nil
+            ),
+            at: 2.5
+        )
+        #expect(fragStabilizer.segments.count == 2)
+        #expect(fragStabilizer.segments[0].sourceText == "Yes. Today we study gradient descent.")
+        #expect(fragStabilizer.segments[0].state == .committed)
+        #expect(fragStabilizer.segments[1].sourceText == "Next topic")
+        #expect(fragStabilizer.segments[1].state == .provisional)
+
+        var qStabilizer = TranscriptStabilizer(enablesMicroIntroMerge: true)
+        _ = qStabilizer.apply(
+            .partial(
+                providerSentenceID: "q1",
+                text: "Why? Because step sizes decay.",
+                startedAt: 0.0,
+                stablePrefixText: nil
+            ),
+            at: 1.5
+        )
+        #expect(qStabilizer.segments.count == 2)
+        #expect(qStabilizer.segments[0].sourceText == "Why?")
+        #expect(qStabilizer.segments[0].state == .committed)
+        #expect(qStabilizer.segments[1].sourceText == "Because step sizes decay.")
+        #expect(qStabilizer.segments[1].state == .provisional)
+
+        // Stable boundary + only 1 speculative stash word must NOT split yet; >= 2 speculative words DO split.
+        var stashThresh = TranscriptStabilizer(enablesMicroIntroMerge: true)
+        _ = stashThresh.apply(
+            .partial(
+                providerSentenceID: "s1",
+                text: "First sentence is complete. And",
+                startedAt: 0.0,
+                stablePrefixText: "First sentence is complete."
+            ),
+            at: 1.0
+        )
+        #expect(stashThresh.segments.count == 1)
+        #expect(stashThresh.segments[0].state == .provisional)
+
+        _ = stashThresh.apply(
+            .partial(
+                providerSentenceID: "s1",
+                text: "First sentence is complete. And then",
+                startedAt: 0.0,
+                stablePrefixText: "First sentence is complete."
+            ),
+            at: 1.4
+        )
+        #expect(stashThresh.segments.count == 2)
+        #expect(stashThresh.segments[0].state == .committed)
+        #expect(stashThresh.segments[0].sourceText == "First sentence is complete.")
+        #expect(stashThresh.segments[1].state == .provisional)
+        #expect(stashThresh.segments[1].sourceText == "And then")
+    }
+
+    @Test func qwen31SpeculativeStashPeriodAbbreviationsAndSplitDecimalNeverTriggerPrematureSplit() {
+        var stabilizer = TranscriptStabilizer(enablesMicroIntroMerge: true)
+
+        // Period inside speculative `stash` must NOT trigger Rule A1 or Rule A2!
+        _ = stabilizer.apply(
+            .partial(
+                providerSentenceID: "1",
+                text: "Today we study gradient descent. Next we discuss momentum",
+                startedAt: 0.0,
+                stablePrefixText: "Today we study"
+            ),
+            at: 1.5
+        )
+        #expect(stabilizer.segments.count == 1)
+        #expect(stabilizer.segments[0].state == .provisional)
+        #expect(!stabilizer.hasPendingPunctuatedCommit)
+
+        // Purely speculative lookahead (`stablePrefixText == ""`) with period must NOT trigger Rule A1 or A2.
+        var lookahead = TranscriptStabilizer(enablesMicroIntroMerge: true)
+        _ = lookahead.apply(
+            .partial(
+                providerSentenceID: "2",
+                text: "Speculative sentence one. Speculative two.",
+                startedAt: 1.0,
+                stablePrefixText: ""
+            ),
+            at: 2.0
+        )
+        #expect(lookahead.segments.count == 1)
+        #expect(lookahead.segments[0].state == .provisional)
+        #expect(!lookahead.hasPendingPunctuatedCommit)
+
+        // Academic abbreviations (`Prof. Smith`, `e.g.`, `3.14`) and decimal split across `sentence.text` + `stash` ("3." + "14").
+        var academic = TranscriptStabilizer(enablesMicroIntroMerge: true)
+        _ = academic.apply(
+            .partial(
+                providerSentenceID: "3",
+                text: "Prof. Smith gave e.g. 3.14 and more values",
+                startedAt: 0.0,
+                stablePrefixText: "Prof. Smith gave e.g. 3."
+            ),
+            at: 2.0
+        )
+        #expect(academic.segments.count == 1)
+        #expect(academic.segments[0].state == .provisional)
+        #expect(!academic.hasPendingPunctuatedCommit)
+    }
+
+    @Test func ruleA2PunctuatedPauseAutoCommitPromotesWithoutDuplicatingFinalOrContinuation() {
+        var stabilizer = TranscriptStabilizer(enablesMicroIntroMerge: true)
+
+        // Synchronous partial with terminal period and NO continuation stays `.provisional` synchronously.
+        _ = stabilizer.apply(
+            .partial(providerSentenceID: "1", text: "Hello world.", startedAt: 0.0),
+            at: 0.5
+        )
+        #expect(stabilizer.segments.count == 1)
+        #expect(stabilizer.segments[0].state == .provisional)
+        // Tiny 2-word fragment does not qualify for 320ms auto-commit.
+        #expect(!stabilizer.hasPendingPunctuatedCommit)
+
+        // Substantial sentence with zero speculative stash qualifies for Rule A2, still `.provisional` synchronously.
+        _ = stabilizer.apply(
+            .partial(providerSentenceID: "1", text: "Today we study gradient descent.", startedAt: 0.0),
+            at: 1.2
+        )
+        #expect(stabilizer.segments.count == 1)
+        #expect(stabilizer.segments[0].state == .provisional)
+        #expect(stabilizer.hasPendingPunctuatedCommit)
+
+        // 320ms pause elapses -> promotePunctuatedUtterances commits in-place cleanly.
+        let promoted = stabilizer.promotePunctuatedUtterances(at: 1.52)
+        #expect(promoted)
+        #expect(!stabilizer.hasPendingPunctuatedCommit)
+        #expect(stabilizer.segments.count == 1)
+        #expect(stabilizer.segments[0].state == .committed)
+        #expect(stabilizer.segments[0].sourceText == "Today we study gradient descent.")
+        #expect(stabilizer.segments[0].endedAt == 1.52)
+
+        // Speaker resumes talking within the SAME sentence_id before ASR's 1300ms silence timeout!
+        _ = stabilizer.apply(
+            .partial(
+                providerSentenceID: "1",
+                text: "Today, we study Gradient Descent. Next we derive momentum.",
+                startedAt: 0.0,
+                stablePrefixText: nil
+            ),
+            at: 2.6
+        )
+        #expect(stabilizer.segments.count == 2)
+        #expect(stabilizer.segments[0].state == .committed)
+        #expect(stabilizer.segments[0].sourceText == "Today we study gradient descent.")
+        #expect(stabilizer.segments[1].state == .provisional)
+        #expect(stabilizer.segments[1].sourceText == "Next we derive momentum.")
+        #expect(stabilizer.hasPendingPunctuatedCommit)
+
+        // Promote second sentence after pause, then receive ASR `.final` matching both sentences -> ZERO duplicates!
+        let promotedSecond = stabilizer.promotePunctuatedUtterances(at: 2.95)
+        #expect(promotedSecond)
+        #expect(stabilizer.segments.count == 2)
+        #expect(stabilizer.segments.allSatisfy { $0.state == .committed })
+
+        _ = stabilizer.apply(
+            .final(
+                providerSentenceID: "1",
+                text: "Today, we study Gradient Descent. Next, we derive momentum.",
+                startedAt: 0.0,
+                endedAt: 4.2
+            ),
+            at: 4.2
+        )
+        #expect(stabilizer.segments.count == 2)
+        #expect(stabilizer.segments.map(\.sourceText) == [
+            "Today we study gradient descent.",
+            "Next we derive momentum."
+        ])
+    }
+
+    @Test func ruleBSoftSplitPrefersStabilizedPrefixAndSkipsSpeculativeStashComma() {
+        var stabilizer = TranscriptStabilizer(enablesMicroIntroMerge: true)
+        let stablePart = (1...20).map { "stable\($0)" }.joined(separator: " ")
+        let stashPart = ", " + (21...32).map { "speculative\($0)" }.joined(separator: " ")
+
+        // Total > 28 words (exceeds soft limit), but the ONLY comma is inside speculative `stash`!
+        _ = stabilizer.apply(
+            .partial(
+                providerSentenceID: "b1",
+                text: stablePart + stashPart,
+                startedAt: 0.0,
+                stablePrefixText: stablePart
+            ),
+            at: 11.0
+        )
+        #expect(stabilizer.segments.count == 1)
+        #expect(stabilizer.segments[0].state == .provisional)
+
+        // Once the comma moves into `stablePrefixText`, soft split commits only the stabilized clause.
+        let stabilizedWithComma = (1...18).map { "stable\($0)" }.joined(separator: " ") + ", stable19 stable20"
+        _ = stabilizer.apply(
+            .partial(
+                providerSentenceID: "b1",
+                text: stabilizedWithComma + " " + (21...32).map { "speculative\($0)" }.joined(separator: " "),
+                startedAt: 0.0,
+                stablePrefixText: stabilizedWithComma
+            ),
+            at: 11.5
+        )
+        #expect(stabilizer.segments.count == 2)
+        #expect(stabilizer.segments[0].state == .committed)
+        #expect(!stabilizer.segments[0].sourceText.contains("speculative"))
+        #expect(stabilizer.segments[1].state == .provisional)
+    }
+
+    @Test func speechSessionCoordinatorClampsStablePrefixAfterDeduplicationTrim() {
+        // Trimmed overlap removes part of stablePrefixText -> remaining stable prefix aligns with cleanedText.
+        let clampedPartial = SpeechSessionCoordinator.clampStablePrefix(
+            "old overlap. Hello world",
+            rawText: "old overlap. Hello world tail",
+            cleanedText: "Hello world tail",
+            wasTrimmed: true
+        )
+        #expect(clampedPartial == "Hello world")
+
+        // Trimmed overlap consumes all of stablePrefixText -> remaining text is purely speculative ("").
+        let clampedEmpty = SpeechSessionCoordinator.clampStablePrefix(
+            "old overlap.",
+            rawText: "old overlap. speculative tail",
+            cleanedText: "speculative tail",
+            wasTrimmed: true
+        )
+        #expect(clampedEmpty == "")
+
+        // Untrimmed nil stays nil.
+        let untouchedNil = SpeechSessionCoordinator.clampStablePrefix(
+            nil,
+            rawText: "Fresh sentence.",
+            cleanedText: "Fresh sentence.",
+            wasTrimmed: false
+        )
+        #expect(untouchedNil == nil)
+    }
+
+    @Test @MainActor func e2eSilentWAVAutoCommitsStabilizedPunctuatedSentenceAfter320msPause() async throws {
+        let sandbox = try makeSandboxDirectory(name: "e2e-rule-a2-320ms")
+        defer { try? FileManager.default.removeItem(at: sandbox) }
+
+        let storageDir = sandbox.appendingPathComponent("Storage", isDirectory: true)
+        let defaultsSuite = "com.lecturecaption.e2e.a2.\(UUID().uuidString)"
+        defer { UserDefaults(suiteName: defaultsSuite)?.removePersistentDomain(forName: defaultsSuite) }
+
+        let audioURL = sandbox.appendingPathComponent("lecture-a2.wav")
+        try writeSyntheticWAV(
+            to: audioURL,
+            sampleRate: 16_000,
+            segments: [
+                .silence(duration: 0.06),
+                .tone(frequency: 440, amplitude: 0.25, duration: 2.2)
+            ]
+        )
+
+        let script = DebugFixtureScript(
+            workspaceID: "rule-a2-ws",
+            asr: .init(
+                events: [
+                    // 1. Speculative stash period must NOT commit early.
+                    .init(
+                        afterAudioBytes: 3_200,
+                        sentenceID: 1,
+                        text: "Today we study",
+                        stashText: " gradient descent.",
+                        beginTimeMS: 0,
+                        sentenceEnd: false
+                    ),
+                    // 2. Stabilized punctuated partial (zero stash) followed by 600ms silence before ASR final ->
+                    //    AppState's 320ms timer promotes and translates BEFORE ASR final arrives!
+                    .init(
+                        afterAudioBytes: 3_200,
+                        delayMS: 60,
+                        sentenceID: 1,
+                        text: "Today we study gradient descent.",
+                        beginTimeMS: 0,
+                        sentenceEnd: false
+                    ),
+                    // 3. Delayed ASR final matching already-promoted sentence -> zero duplication!
+                    .init(
+                        afterAudioBytes: 3_200,
+                        delayMS: 450,
+                        sentenceID: 1,
+                        text: "Today we study gradient descent.",
+                        beginTimeMS: 0,
+                        endTimeMS: 1_500,
+                        sentenceEnd: true
+                    )
+                ]
+            ),
+            translation: .init(
+                enabled: true,
+                fallbackPrefix: "[译]"
+            )
+        )
+        let scriptURL = sandbox.appendingPathComponent("rule-a2-script.json")
+        try writeFixtureScript(script, to: scriptURL)
+
+        let env = [
+            DebugFixtureHarness.storageDirKey: storageDir.path,
+            DebugFixtureHarness.defaultsSuiteKey: defaultsSuite,
+            DebugFixtureHarness.audioFileKey: audioURL.path,
+            DebugFixtureHarness.audioSpeedKey: "2.0",
+            DebugFixtureHarness.fixtureScriptKey: scriptURL.path
+        ]
+
+        try await DebugFixtureHarness.withEnvironment(env) {
+            let appState = AppState(
+                punctuatedCommitInterval: .milliseconds(120),
+                stopASRDrainTimeout: .seconds(2),
+                stopTranslationDrainTimeout: .seconds(2)
+            )
+            await appState.startSession()
+            #expect(appState.captureError == nil)
+
+            try await waitUntilMainActor(timeout: .seconds(5), description: "320ms pause auto-commit translated") {
+                appState.captionSegments.count == 1
+                    && appState.captionSegments[0].state == .completed
+                    && appState.captionSegments[0].sourceText == "Today we study gradient descent."
+            }
+
+            // Wait past the delayed ASR final to confirm zero duplication.
+            try await Task.sleep(for: .milliseconds(550))
+            #expect(appState.captionSegments.count == 1)
+            #expect(appState.captionSegments[0].sourceText == "Today we study gradient descent.")
+
+            await appState.stopSession()
+            #expect(appState.phase == .completed)
+            let saved = try #require(
+                LocalSessionHistoryStore(fileURL: storageDir.appendingPathComponent("Sessions.sqlite")).load().first
+            )
+            #expect(saved.segments.count == 1)
+            #expect(saved.segments[0].state == .completed)
         }
     }
 }

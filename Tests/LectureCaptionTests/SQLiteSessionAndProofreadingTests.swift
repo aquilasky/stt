@@ -30,8 +30,7 @@ private struct IsolatedSQLiteFixture {
             apiUsageStore: APIUsageStore(fileURL: directory.appendingPathComponent("APIUsage.json")),
             listeningPreferences: preferences,
             credentialsStore: LocalCredentialsStore(fileURL: directory.appendingPathComponent("LocalCredentials.json")),
-            translationProvider: translationProvider,
-            partialTranslationDebounce: .milliseconds(20)
+            translationProvider: translationProvider
         )
     }
 

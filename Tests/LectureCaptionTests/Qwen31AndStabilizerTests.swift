@@ -187,16 +187,23 @@ import Testing
     """
 
     #expect(try AliyunRealtimeProtocol.parseServerEvents(englishStringStash, expectedTaskID: "task-1") == [
-        .partial(providerSentenceID: "1", text: "Welcome to QwenAudio", startedAt: 0.2)
+        .partial(providerSentenceID: "1", text: "Welcome to QwenAudio", startedAt: 0.2, stablePrefixText: "Welcome to")
     ])
     #expect(try AliyunRealtimeProtocol.parseServerEvents(outputObjectStash, expectedTaskID: "task-1") == [
-        .partial(providerSentenceID: "1", text: "Hello world", startedAt: 0.2)
+        .partial(providerSentenceID: "1", text: "Hello world", startedAt: 0.2, stablePrefixText: "Hello")
     ])
     #expect(try AliyunRealtimeProtocol.parseServerEvents(stashOnlyEarlyPartial, expectedTaskID: "task-1") == [
-        .partial(providerSentenceID: "2", text: "你好", startedAt: 0.15)
+        .partial(providerSentenceID: "2", text: "你好", startedAt: 0.15, stablePrefixText: "")
     ])
     #expect(try AliyunRealtimeProtocol.parseServerEvents(stashTextField, expectedTaskID: "task-1") == [
-        .partial(providerSentenceID: "3", text: "梯度下降", startedAt: 0.3)
+        .partial(providerSentenceID: "3", text: "梯度下降", startedAt: 0.3, stablePrefixText: "梯度")
+    ])
+
+    let noStashPartial = """
+    {"header":{"task_id":"task-1","event":"result-generated"},"payload":{"output":{"sentence":{"text":"Fully stabilized sentence.","begin_time":400,"sentence_end":false,"sentence_id":4}}}}
+    """
+    #expect(try AliyunRealtimeProtocol.parseServerEvents(noStashPartial, expectedTaskID: "task-1") == [
+        .partial(providerSentenceID: "4", text: "Fully stabilized sentence.", startedAt: 0.4, stablePrefixText: nil)
     ])
 }
 
@@ -216,11 +223,11 @@ import Testing
     ])
     #expect(try AliyunRealtimeProtocol.parseServerEvents(finalWithExplicitStashID, expectedTaskID: "task-1") == [
         .final(providerSentenceID: "1", text: "First sentence.", startedAt: 0.1, endedAt: 1.0),
-        .partial(providerSentenceID: "2", text: "Second start", startedAt: 1.1)
+        .partial(providerSentenceID: "2", text: "Second start", startedAt: 1.1, stablePrefixText: "")
     ])
     #expect(try AliyunRealtimeProtocol.parseServerEvents(finalWithImplicitStashID, expectedTaskID: "task-1") == [
         .final(providerSentenceID: "2", text: "Second sentence.", startedAt: 1.1, endedAt: 2.0),
-        .partial(providerSentenceID: "3", text: "Third start", startedAt: 2.1)
+        .partial(providerSentenceID: "3", text: "Third start", startedAt: 2.1, stablePrefixText: "")
     ])
 }
 
@@ -298,7 +305,7 @@ import Testing
     #expect(received == [
         .ready,
         .final(providerSentenceID: "1", text: "Sentence one.", startedAt: 0.1, endedAt: 1.0),
-        .partial(providerSentenceID: "2", text: "Sentence two", startedAt: 1.1),
+        .partial(providerSentenceID: "2", text: "Sentence two", startedAt: 1.1, stablePrefixText: ""),
         .finished
     ])
 }

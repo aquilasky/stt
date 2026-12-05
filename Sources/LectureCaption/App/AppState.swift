@@ -78,6 +78,9 @@ final class AppState {
     @ObservationIgnored private var transcriptStabilizer = TranscriptStabilizer(enablesMicroIntroMerge: true)
     @ObservationIgnored private var pendingMicroIntroTask: Task<Void, Never>?
     @ObservationIgnored var microIntroPromotionDelay: Duration = .milliseconds(1_500)
+    @ObservationIgnored private var pendingPunctuatedCommitTask: Task<Void, Never>?
+    @ObservationIgnored private var pendingPunctuatedCommitSignature: String?
+    @ObservationIgnored var punctuatedCommitInterval: Duration
     @ObservationIgnored private var sessionAudioStartUptime: TimeInterval?
     @ObservationIgnored private var liveTranslationCoordinator: LiveTranslationCoordinator?
     @ObservationIgnored private var translatedSegmentIDs: Set<UUID> = []
@@ -86,7 +89,6 @@ final class AppState {
     @ObservationIgnored private let speechProviderFactoryOverride: SpeechSessionCoordinator.ProviderFactory?
     @ObservationIgnored private let speechSessionPolicy: SpeechSessionPolicy
     @ObservationIgnored private let networkMonitorFactory: @Sendable () -> any NetworkPathMonitoring
-    @ObservationIgnored private let partialTranslationDebounce: Duration
     @ObservationIgnored private let stopASRDrainTimeout: Duration
     @ObservationIgnored private let stopTranslationDrainTimeout: Duration
     @ObservationIgnored private let sessionHistoryStore: LocalSessionHistoryStore
@@ -114,7 +116,7 @@ final class AppState {
             listeningPreferences: AppState.defaultListeningPreferences,
             credentialsStore: .default,
             translationProvider: nil,
-            partialTranslationDebounce: .milliseconds(220),
+            punctuatedCommitInterval: .milliseconds(320),
             stopASRDrainTimeout: .milliseconds(2_500),
             stopTranslationDrainTimeout: .seconds(4),
             speechSessionPolicy: .init(),
@@ -129,7 +131,7 @@ final class AppState {
         listeningPreferences: UserDefaults = AppState.defaultListeningPreferences,
         credentialsStore: LocalCredentialsStore = .default,
         translationProvider: (any TranslationProvider)? = nil,
-        partialTranslationDebounce: Duration = .milliseconds(220),
+        punctuatedCommitInterval: Duration = .milliseconds(320),
         stopASRDrainTimeout: Duration = .milliseconds(2_500),
         stopTranslationDrainTimeout: Duration = .seconds(4),
         speechSessionPolicy: SpeechSessionPolicy = .init(),
@@ -142,7 +144,7 @@ final class AppState {
         self.speechSessionPolicy = speechSessionPolicy
         self.speechProviderFactoryOverride = speechProviderFactory
         self.networkMonitorFactory = networkMonitorFactory
-        self.partialTranslationDebounce = partialTranslationDebounce
+        self.punctuatedCommitInterval = punctuatedCommitInterval
         self.stopASRDrainTimeout = stopASRDrainTimeout
         self.stopTranslationDrainTimeout = stopTranslationDrainTimeout
         #if DEBUG
@@ -333,6 +335,7 @@ final class AppState {
         sessionAudioStartUptime = startUptime
         pendingMicroIntroTask?.cancel()
         pendingMicroIntroTask = nil
+        cancelPendingPunctuatedCommitTimer()
         let timeline: SessionTimeline
         if isContinuationPrepared {
             activeSession?.context = context
@@ -403,6 +406,7 @@ final class AppState {
 
     func pauseSession() {
         guard canPause else { return }
+        cancelPendingPunctuatedCommitTimer()
         isInputActive = false
         phase = .manuallyPaused
         requestProviderFinish()
@@ -425,6 +429,7 @@ final class AppState {
 
         pendingMicroIntroTask?.cancel()
         pendingMicroIntroTask = nil
+        cancelPendingPunctuatedCommitTimer()
         audioCaptureController.stop()
         isInputActive = false
         inputLevelDBFS = -96
@@ -448,7 +453,6 @@ final class AppState {
         let activeCoordinator = liveTranslationCoordinator
         let drained: Bool
         if let activeCoordinator {
-            await activeCoordinator.cancelUnconfirmedPartials()
             drained = await activeCoordinator.drain(timeout: stopTranslationDrainTimeout)
         } else {
             drained = true
@@ -509,6 +513,7 @@ final class AppState {
             return
         }
 
+        cancelPendingPunctuatedCommitTimer()
         isInputActive = false
         phase = .autoPaused
         requestProviderFinish()
@@ -650,6 +655,7 @@ final class AppState {
             applyTranscriptUpdate(transcriptStabilizer.apply(timelineEvent, at: currentSessionElapsedTime()))
             RecognitionDiagnostics.shared.record(.transcriptApplyMS, (RecognitionDiagnostics.now - applyStarted) * 1000)
             updatePendingMicroIntroTimer()
+            updatePendingPunctuatedCommitTimer()
             await syncLiveTranslationCoordinator()
             let updatedCommittedCount = captionSegments.reduce(into: 0) { count, segment in
                 if segment.state != .provisional { count += 1 }
@@ -697,6 +703,7 @@ final class AppState {
     private func finalizeProviderTranscriptSynchronously() -> Bool {
         pendingMicroIntroTask?.cancel()
         pendingMicroIntroTask = nil
+        cancelPendingPunctuatedCommitTimer()
         let hadProvisional = transcriptStabilizer.segments.contains { $0.state == .provisional }
         let updated = transcriptStabilizer.finalizeProviderTask()
         guard hadProvisional else { return false }
@@ -751,6 +758,79 @@ final class AppState {
             return
         }
         saveCurrentSession()
+    }
+
+    private func cancelPendingPunctuatedCommitTimer() {
+        pendingPunctuatedCommitTask?.cancel()
+        pendingPunctuatedCommitTask = nil
+        pendingPunctuatedCommitSignature = nil
+    }
+
+    private func updatePendingPunctuatedCommitTimer() {
+        guard let signature = transcriptStabilizer.pendingPunctuatedCommitSignature,
+              !isStoppingSession,
+              phase != .completed,
+              phase != .manuallyPaused,
+              phase != .autoPaused,
+              activeSession?.endedAt == nil else {
+            cancelPendingPunctuatedCommitTimer()
+            return
+        }
+        if signature == pendingPunctuatedCommitSignature, pendingPunctuatedCommitTask != nil {
+            return
+        }
+        pendingPunctuatedCommitTask?.cancel()
+        pendingPunctuatedCommitSignature = signature
+        let generation = sessionGeneration
+        let delay = punctuatedCommitInterval
+        pendingPunctuatedCommitTask = Task { @MainActor [weak self] in
+            if delay > .zero {
+                do {
+                    try await Task.sleep(for: delay)
+                } catch {
+                    return
+                }
+            }
+            guard !Task.isCancelled else { return }
+            await self?.promotePunctuatedUtterancesIfDue(generation: generation)
+        }
+    }
+
+    private func promotePunctuatedUtterancesIfDue(generation: Int) async {
+        pendingPunctuatedCommitTask = nil
+        pendingPunctuatedCommitSignature = nil
+        guard sessionGeneration == generation,
+              !isStoppingSession,
+              phase != .completed,
+              phase != .manuallyPaused,
+              phase != .autoPaused,
+              activeSession?.endedAt == nil else {
+            return
+        }
+        let previousCommittedIDs = Set(
+            captionSegments
+                .filter { $0.state != .provisional }
+                .map(\.id)
+        )
+        guard transcriptStabilizer.promotePunctuatedUtterances(at: currentSessionElapsedTime() ?? 0) else {
+            return
+        }
+        applyTranscriptUpdate(transcriptStabilizer.segments)
+        await syncLiveTranslationCoordinator()
+        guard sessionGeneration == generation,
+              phase != .completed,
+              activeSession?.endedAt == nil else {
+            return
+        }
+        let newlyCommitted = captionSegments.filter {
+            $0.state != .provisional && !previousCommittedIDs.contains($0.id)
+        }
+        if newlyCommitted.count == 1 {
+            saveUpdatedSegment(newlyCommitted[0])
+        } else if !newlyCommitted.isEmpty {
+            saveCurrentSession()
+        }
+        updatePendingPunctuatedCommitTimer()
     }
 
     private func persistPromotedTranscriptIfActive() async {
@@ -961,6 +1041,7 @@ final class AppState {
         activeSession = LectureSession(context: latestRecord.session.context, provider: latestRecord.session.provider)
         pendingMicroIntroTask?.cancel()
         pendingMicroIntroTask = nil
+        cancelPendingPunctuatedCommitTimer()
         captionSegments = normalizedSegments
         transcriptStabilizer = TranscriptStabilizer(segments: normalizedSegments, enablesMicroIntroMerge: true)
         translatedSegmentIDs = Set(
@@ -1033,8 +1114,9 @@ final class AppState {
                   self.liveTranslationCoordinator === coordinator else {
                 return
             }
-            let event = await coordinator.enqueueFinalRetry(request)
-            self.receiveLiveTranslationEvent(event, generation: generation)
+            if let event = await coordinator.enqueueFinalRetry(request) {
+                self.receiveLiveTranslationEvent(event, generation: generation)
+            }
         }
     }
 
@@ -1053,7 +1135,6 @@ final class AppState {
             provider: provider,
             usageStore: apiUsageStore,
             sessionID: activeSession?.id,
-            partialDebounceInterval: partialTranslationDebounce,
             contextResolver: { [weak self] segmentID in
                 await self?.recentTranslationContext(for: segmentID) ?? []
             },
@@ -1158,6 +1239,11 @@ final class AppState {
             guard let segment = captionSegments.first(where: { $0.id == segmentID }),
                   !segment.userEdited,
                   segment.translatedText == nil else {
+                return
+            }
+            if draft.text.isEmpty,
+               let existing = liveTranslationDrafts[segmentID],
+               !existing.text.isEmpty {
                 return
             }
             liveTranslationDrafts[segmentID] = draft

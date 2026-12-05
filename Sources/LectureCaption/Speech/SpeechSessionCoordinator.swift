@@ -574,14 +574,15 @@ actor SpeechSessionCoordinator {
             }
             ensureSendLoopRunning()
 
-        case let .partial(sentenceID, rawText, startedAt):
-            let processedText = processIncomingText(rawText, isFinal: false)
-            guard let processedText, !processedText.isEmpty else { return }
-            activeProvisionals[sentenceID] = processedText
+        case let .partial(sentenceID, rawText, startedAt, rawStablePrefixText):
+            let processed = processIncomingPartial(rawText, stablePrefixText: rawStablePrefixText)
+            guard let processed, !processed.text.isEmpty else { return }
+            activeProvisionals[sentenceID] = processed.text
             let rawEvent = TranscriptEvent.partial(
                 providerSentenceID: sentenceID,
-                text: processedText,
-                startedAt: startedAt
+                text: processed.text,
+                startedAt: startedAt,
+                stablePrefixText: processed.stablePrefixText
             )
             if let mapped = timeline.map(rawEvent) {
                 await onEvent(.transcript(mapped))
@@ -642,6 +643,55 @@ actor SpeechSessionCoordinator {
         case .finished:
             await handleProviderFinished(from: provider)
         }
+    }
+
+    private func processIncomingPartial(
+        _ text: String,
+        stablePrefixText: String?
+    ) -> (text: String, stablePrefixText: String?)? {
+        guard remainingReplayDedupeBudget > 0 else {
+            return (text, Self.clampStablePrefix(stablePrefixText, rawText: text, cleanedText: text, wasTrimmed: false))
+        }
+        let result = deduplicator.deduplicate(text)
+        if result.isFullyDuplicate {
+            return nil
+        }
+        let clampedStable = Self.clampStablePrefix(
+            stablePrefixText,
+            rawText: text,
+            cleanedText: result.cleanedText,
+            wasTrimmed: result.wasTrimmed
+        )
+        return (result.cleanedText, clampedStable)
+    }
+
+    static func clampStablePrefix(
+        _ stablePrefixText: String?,
+        rawText: String,
+        cleanedText: String,
+        wasTrimmed: Bool
+    ) -> String? {
+        guard let stablePrefixText else { return nil }
+        let trimmedStable = stablePrefixText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedStable.isEmpty else { return "" }
+
+        let trimmedCleaned = cleanedText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedCleaned.isEmpty else { return "" }
+
+        if !wasTrimmed {
+            if trimmedCleaned.hasPrefix(trimmedStable) {
+                return trimmedStable
+            }
+            let clampedLength = min(trimmedCleaned.count, trimmedStable.count)
+            return String(trimmedCleaned.prefix(clampedLength)).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+
+        let trimmedRaw = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedPrefixCount = max(0, trimmedRaw.count - trimmedCleaned.count)
+        let remainingStableCount = trimmedStable.count - trimmedPrefixCount
+        guard remainingStableCount > 0 else { return "" }
+        let clampedLength = min(trimmedCleaned.count, remainingStableCount)
+        return String(trimmedCleaned.prefix(clampedLength)).trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     private func processIncomingText(_ text: String, isFinal: Bool) -> String? {

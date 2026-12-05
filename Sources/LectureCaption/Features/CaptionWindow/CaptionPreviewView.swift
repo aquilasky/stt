@@ -298,6 +298,8 @@ struct BreathingTranslationPlaceholder: View {
             .foregroundStyle(color)
             .opacity(reduceMotion ? 0.55 : (isDimmed ? 0.28 : 0.82))
             .frame(maxWidth: .infinity, minHeight: lineHeight, maxHeight: lineHeight, alignment: alignment)
+            .textSelection(.disabled)
+            .accessibilityElement(children: .ignore)
             .accessibilityLabel("正在翻译")
             .onAppear {
                 guard !reduceMotion else { return }
@@ -405,10 +407,12 @@ struct CaptionPreviewSegmentView: View {
                     sourceText: segment.sourceText,
                     font: .system(size: fontSize, weight: focusLevel.sourceWeight)
                 )
+                .textSelection(.enabled)
             } else {
                 Text(segment.sourceText)
                     .font(.system(size: fontSize * focusLevel.sourceScale, weight: focusLevel.sourceWeight))
                     .foregroundStyle(.primary)
+                    .textSelection(.enabled)
             }
 
             if let translation = segment.translatedText {
@@ -416,10 +420,12 @@ struct CaptionPreviewSegmentView: View {
                     .font(.system(size: translationFontSize, weight: .medium))
                     .foregroundStyle(.secondary)
                     .contentTransition(.opacity)
+                    .textSelection(.enabled)
             } else if let draft = liveDraft, !draft.text.isEmpty {
                 Text(draft.text)
                     .font(.system(size: translationFontSize, weight: .medium))
                     .foregroundStyle(.secondary.opacity(segment.state == .provisional ? 0.82 : 0.92))
+                    .textSelection(.enabled)
             } else if showsAwaitingPlaceholder {
                 BreathingTranslationPlaceholder(
                     fontSize: translationFontSize,
@@ -458,7 +464,6 @@ struct CaptionPreviewSegmentView: View {
         .onChange(of: isHeightLocked) { _, locked in
             heightLock.resetIfUnlocked(isLocked: locked)
         }
-        .textSelection(.enabled)
         .padding(.vertical, 6)
         .padding(.horizontal, isHighlighted ? 12 : 0)
         .background(
