@@ -478,6 +478,85 @@ struct LiveStreamingTranslationTests {
         #expect(scrollRequest?.visibleText == ["正在流式生成的译文"])
     }
 
+    @Test @MainActor func breathingPlaceholderAccessibilityTreeDoesNotRecurseInsideSelectableCaptionRow() async {
+        let segID = UUID()
+        let translatingSegment = CaptionSegment(
+            id: segID,
+            sequence: 0,
+            sourceText: "Today we study gradient descent.",
+            startedAt: 0,
+            endedAt: 1.5,
+            state: .translating
+        )
+        let awaitingDraft = LiveTranslationDraft(
+            text: "",
+            sourceText: translatingSegment.sourceText,
+            isAwaitingFirstToken: true,
+            revision: 1
+        )
+        let row = CaptionPreviewSegmentView(
+            segment: translatingSegment,
+            fontSize: 18,
+            sessionStartedAt: .now,
+            showsTimestamps: true,
+            focusLevel: .focused,
+            liveDraft: awaitingDraft,
+            onRetryTranslation: nil
+        )
+        #expect(row.showsAwaitingPlaceholder)
+
+        let host = NSHostingView(rootView: row)
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 720, height: 240),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        window.contentView = host
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        host.frame = NSRect(x: 0, y: 0, width: 720, height: 240)
+        host.layoutSubtreeIfNeeded()
+        window.displayIfNeeded()
+        await Task.yield()
+
+        // Recursively query AppKit accessibility attributes across the entire hosted row
+        // (regression test for macOS 26/27 SwiftUI AX label recursion inside `.textSelection(.enabled)`).
+        var visited = Set<ObjectIdentifier>()
+        let labelSel = #selector(NSAccessibilityProtocol.accessibilityLabel)
+        let roleSel = #selector(NSAccessibilityProtocol.accessibilityRole)
+        let titleSel = #selector(NSAccessibilityProtocol.accessibilityTitle)
+        let valueSel = #selector(NSAccessibilityProtocol.accessibilityValue)
+        let childrenSel = #selector(NSAccessibilityProtocol.accessibilityChildren)
+
+        func walkAX(_ element: AnyObject) {
+            let oid = ObjectIdentifier(element)
+            guard visited.insert(oid).inserted else { return }
+            if let obj = element as? NSObject {
+                if obj.responds(to: labelSel) {
+                    _ = obj.perform(labelSel)
+                }
+                if obj.responds(to: roleSel) {
+                    _ = obj.perform(roleSel)
+                }
+                if obj.responds(to: titleSel) {
+                    _ = obj.perform(titleSel)
+                }
+                if obj.responds(to: valueSel) {
+                    _ = obj.perform(valueSel)
+                }
+                if obj.responds(to: childrenSel),
+                   let children = obj.perform(childrenSel)?.takeUnretainedValue() as? [AnyObject] {
+                    for child in children {
+                        walkAX(child)
+                    }
+                }
+            }
+        }
+        walkAX(host)
+        #expect(!visited.isEmpty)
+    }
+
     @Test @MainActor func fullE2ESilentWAVCommitDrivenSinglePassSSEAndStopDrain() async throws {
         let sandbox = try makeSandboxDirectory(name: "e2e-commit-driven-sse")
         defer { try? FileManager.default.removeItem(at: sandbox) }
