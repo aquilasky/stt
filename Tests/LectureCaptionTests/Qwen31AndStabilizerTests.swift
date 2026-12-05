@@ -379,6 +379,101 @@ import Testing
         "After reconnect."
     ])
     #expect(stabilizer.segments.allSatisfy { $0.state == .committed })
+    #expect(stabilizer.stabilizedTextBySegmentID.isEmpty)
+}
+
+@Test func transcriptStabilizerEnforcesStrictOneToOneCloudSegmentationAndTracksStablePrefix() {
+    var stabilizer = TranscriptStabilizer()
+
+    // 1. Pure speculative stash (`stablePrefixText == ""`): sourceText shows immediately, stabilized prefix is absent.
+    _ = stabilizer.apply(.partial(
+        providerSentenceID: "1",
+        text: "Today we study",
+        startedAt: 0.0,
+        stablePrefixText: ""
+    ))
+    #expect(stabilizer.segments.count == 1)
+    let seg1ID = stabilizer.segments[0].id
+    #expect(stabilizer.segments[0].state == .provisional)
+    #expect(stabilizer.segments[0].sourceText == "Today we study")
+    #expect(stabilizer.stabilizedTextBySegmentID[seg1ID] == nil)
+
+    // 2. Multi-sentence + 60-word long partial on the SAME `sentence_id` MUST NOT split locally!
+    let longMultiSentence = "Today we study gradient descent. Next we analyze convergence across "
+        + (1...55).map { "word\($0)" }.joined(separator: " ")
+    let stablePart = "Today we study gradient descent. Next we analyze convergence"
+    _ = stabilizer.apply(.partial(
+        providerSentenceID: "1",
+        text: longMultiSentence,
+        startedAt: 0.0,
+        stablePrefixText: stablePart
+    ))
+    #expect(stabilizer.segments.count == 1)
+    #expect(stabilizer.segments[0].id == seg1ID)
+    #expect(stabilizer.segments[0].state == .provisional)
+    #expect(stabilizer.segments[0].sourceText == longMultiSentence)
+    #expect(stabilizer.stabilizedTextBySegmentID[seg1ID] == stablePart)
+
+    // 3. When `stablePrefixText == nil` (no separate stash), entire normalizedText is stabilized.
+    _ = stabilizer.apply(.partial(
+        providerSentenceID: "1",
+        text: "Today we study gradient descent. Next we analyze convergence.",
+        startedAt: 0.0,
+        stablePrefixText: nil
+    ))
+    #expect(stabilizer.segments.count == 1)
+    #expect(stabilizer.segments[0].state == .provisional)
+    #expect(stabilizer.stabilizedTextBySegmentID[seg1ID] == "Today we study gradient descent. Next we analyze convergence.")
+
+    // 4. Only cloud `.final` commits the segment in place (preserving UUID) and clears its stabilized prefix entry.
+    _ = stabilizer.apply(.final(
+        providerSentenceID: "1",
+        text: "Today we study gradient descent. Next we analyze convergence.",
+        startedAt: 0.0,
+        endedAt: 14.5
+    ))
+    #expect(stabilizer.segments.count == 1)
+    #expect(stabilizer.segments[0].id == seg1ID)
+    #expect(stabilizer.segments[0].state == .committed)
+    #expect(stabilizer.segments[0].endedAt == 14.5)
+    #expect(stabilizer.stabilizedTextBySegmentID[seg1ID] == nil)
+
+    // 5. Short cloud `.final` (e.g., "Well,") commits immediately with zero local micro-intro parking.
+    _ = stabilizer.apply(.final(
+        providerSentenceID: "2",
+        text: "Well,",
+        startedAt: 15.0,
+        endedAt: 15.4
+    ))
+    #expect(stabilizer.segments.count == 2)
+    #expect(stabilizer.segments[1].state == .committed)
+    #expect(stabilizer.segments[1].sourceText == "Well,")
+}
+
+@Test func speechSessionCoordinatorClampsStablePrefixAfterDeduplicationTrim() {
+    let clampedPartial = SpeechSessionCoordinator.clampStablePrefix(
+        "old overlap. Hello world",
+        rawText: "old overlap. Hello world tail",
+        cleanedText: "Hello world tail",
+        wasTrimmed: true
+    )
+    #expect(clampedPartial == "Hello world")
+
+    let clampedEmpty = SpeechSessionCoordinator.clampStablePrefix(
+        "old overlap.",
+        rawText: "old overlap. speculative tail",
+        cleanedText: "speculative tail",
+        wasTrimmed: true
+    )
+    #expect(clampedEmpty == "")
+
+    let untouchedNil = SpeechSessionCoordinator.clampStablePrefix(
+        nil,
+        rawText: "Fresh sentence.",
+        cleanedText: "Fresh sentence.",
+        wasTrimmed: false
+    )
+    #expect(untouchedNil == nil)
 }
 
 private actor StashMockWebSocketTransport: AliyunWebSocketTransport {

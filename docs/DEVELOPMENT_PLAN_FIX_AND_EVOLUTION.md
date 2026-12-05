@@ -1,9 +1,9 @@
-# LectureCaption 缺陷修复与架构演进开发计划（1.1.9 ～ 1.3.3）
+# LectureCaption 缺陷修复与架构演进开发计划（1.1.9 ～ 1.3.4）
 
-> 文档状态：In Progress（`1.1.9` ～ `1.3.2` 已合并；`1.3.3` / [#108](https://github.com/aquilasky/stt/issues/108) 开发验证中）
+> 文档状态：In Progress（`1.1.9` ～ `1.3.3` 已合并；`1.3.4` / [#110](https://github.com/aquilasky/stt/issues/110) 开发验证中）
 > 制定日期：2026-12-05
-> 完成基线：`1.3.2`（`#96` 自动化 E2E 基建 + `1.1.9` ～ `1.1.13` 缺陷清零 + `1.2.0` 实时流式翻译 + `1.3.0` ～ `1.3.2` 架构演进全部落地；`1.3.3` 升级为方案 B 定稿驱动单次 SSE 流式翻译）
-> 覆盖范围：`1.1.9` ～ `1.1.13`（缺陷清零）→ `1.2.0`（低延迟流式翻译）→ `1.3.0` ～ `1.3.3`（高可用、存储演进与方案 B 翻译体验/成本优化）
+> 完成基线：`1.3.3`（`#96` 自动化 E2E 基建 + `1.1.9` ～ `1.1.13` 缺陷清零 + `1.2.0` 实时流式翻译 + `1.3.0` ～ `1.3.3` 架构演进全部落地；`1.3.4` 升级为 100% 云端断句 + 稳定前缀子句/分块预译 + 零 `…` 不回缩平滑交接）
+> 覆盖范围：`1.1.9` ～ `1.1.13`（缺陷清零）→ `1.2.0`（低延迟流式翻译）→ `1.3.0` ～ `1.3.4`（高可用、存储演进与云端断句 + 稳定前缀流式预译体验优化）
 > 目标平台：macOS 14+ / Apple Silicon（`arm64`）
 
 ## 1. 背景与权威衔接关系
@@ -41,7 +41,8 @@
 | 7 | `1.3.0` | 阶段三：架构演进 | [#92](https://github.com/aquilasky/stt/issues/92)（PR [#106](https://github.com/aquilasky/stt/pull/106) 已合并） | `feature/92-ringbuffer-reconnect-replay` | 后台音频协调器下沉、弱网死链探测与动态攒批、采样环形缓冲重连补发及去重 |
 | 8 | `1.3.1` | 阶段三：架构演进 | [#93](https://github.com/aquilasky/stt/issues/93)（PR [#104](https://github.com/aquilasky/stt/pull/104) 已合并） | `feature/93-adaptive-smart-segmenter` | 课堂超长从句软/硬上限自然边界切分与 1.5s 微短引子合并 |
 | 9 | `1.3.2` | 阶段三：架构演进 | [#94](https://github.com/aquilasky/stt/issues/94)（PR [#105](https://github.com/aquilasky/stt/pull/105) 已合并） | `feature/94-sqlite-fts-and-proofreading` | 原生 SQLite WAL 增量落盘、FTS5 跨课堂全文检索、单句校对编辑与 Markdown 导出 |
-| 10 | `1.3.3` | 阶段三：架构演进 | [#108](https://github.com/aquilasky/stt/issues/108) | `feature/108-commit-driven-streaming-translation` | 方案 B：区分 Qwen 3.1 `sentence.text`/`stash`、稳定句末自动切段与 320 ms 短停顿定稿、纯定稿驱动单次 SSE 流式翻译（零 `.provisional` 请求、零回退 `…`） |
+| 10 | `1.3.3` | 阶段三：架构演进 | [#108](https://github.com/aquilasky/stt/issues/108)（PR [#109](https://github.com/aquilasky/stt/pull/109) 已合并） | `feature/108-commit-driven-streaming-translation` | 方案 B：区分 Qwen 3.1 `sentence.text`/`stash`、稳定句末自动切段与 320 ms 短停顿定稿、纯定稿驱动单次 SSE 流式翻译（零 `.provisional` 请求、零回退 `…`） |
+| 11 | `1.3.4` | 阶段三：架构演进 | [#110](https://github.com/aquilasky/stt/issues/110) | `feature/110-cloud-segmentation-stable-pretranslate` | 100% 云端断句（移除本地切段）+ 稳定前缀子句/分块预译（`350ms` 防抖/`1.5s` 冷却/不掐断在途流/定稿一致零重复）+ 零 `…` 占位与不回缩平滑交接 |
 
 > **暂缓与独立评估项（不混入上述序列）**：
 > - [#82](https://github.com/aquilasky/stt/issues/82)（右上角按钮初始浅色外观问题）：低优先级 UI 外观项，待复现确认后独立处理。
@@ -117,6 +118,31 @@
   - 验证 `stopSession()` 在正常排空与超时边界下均不落盘 `.translating` 状态。
 - **预计工期**：1.5～2 个开发日。
 
+### 5.5 Feature `1.3.4`：100% 云端断句 + 稳定前缀子句/分块预译 + 零 `…` 不回缩平滑交接（[#110](https://github.com/aquilasky/stt/issues/110)）
+
+- **问题根因（基于 `1.3.3` 实测反馈）**：
+  1. 本地自动切句与 `SmartSegmenter` 在复杂讲课语境下仍可能打碎云端原本完整的语义句；回到严格 1:1 云端断句最忠实于 ASR 语义边界。
+  2. 在纯定稿驱动模式下，讲者连续说长句时若直到云端 `sentence_end == true` 才首次翻译，首译等待过长；而首字前的 `…` 呼吸占位在视觉上造成干扰。
+- **核心机制**：
+  - **100% 云端原生断句（移除本地切段）**：
+    - `TranscriptStabilizer` 恢复严格 1:1 云端断句（1 个云端 `providerSentenceID` == 1 个 `CaptionSegment`），仅在云端 `.final`（`sentence_end == true`）或任务边界 `finalizeProviderTask()` 定稿。
+    - 移除 `SmartSegmenter.swift`（及 `SmartSegmenterTests.swift`）以及 `AppState` 中的 `pendingMicroIntroTask` / `pendingPunctuatedCommitTask`。
+    - 保留 `TranscriptEvent.partial(..., stablePrefixText:)`，UI 原文实时展示完整 `sentence.text + stash`（0ms 延迟），同时在 `TranscriptStabilizer.stabilizedTextBySegmentID` 仅追踪已稳定前缀（纯 `stash` 不入表）。
+  - **稳定前缀子句/分块预译（`LiveTranslationCoordinator`）**：
+    - `.provisional` 阶段完全忽略预测 `stash`（稳定前缀为空时 0 请求）；仅当稳定前缀跨过有意义子句/分块门限时调度预译：
+      - 首轮预译：稳定前缀以子句/句末标点结尾且达 `>= 3` 西文词或 `>= 5` CJK 字，或达到 `latinWords/6 + cjkChars/10 >= 1.0`；
+      - 后续轮次：相对上次派发的稳定前缀净增量在标点处达 `>= 4` 西文词或 `>= 6` CJK 字，或达到 `deltaLatin/7 + deltaCJK/12 >= 1.0`；
+    - 调度等待 `max(350ms 防抖, 距上次预译启动的 1.5s 剩余冷却)`，且仅预测 `stash` 变化不重置稳定前缀防抖计时器；
+    - **绝不中途掐断在途 partial SSE 流**：已有在途预译流时让其完整跑完并上屏（保留已计费 Token），完成后按最新稳定前缀重新评估是否调度下一轮；
+    - **定稿三分支无损收敛**：
+      1. 已完成预译与 `final` 原文完全一致 → 0 额外请求、0ms 直接提升为正式译文；
+      2. 在途预译原文与 `final` 完全一致 → 原地收编（`adoptedFinalRevision`），完成后直接定稿，0 重复请求（失败时自动 1 次权威回退）；
+      3. `final` 新增尾词或尚未预译 → 取消被替代的预译流并入队 1 次权威 `final` SSE 流。
+  - **零 `…` 占位 + 不回缩平滑交接**：
+    - 彻底移除 `BreathingTranslationPlaceholder` 与 `showsAwaitingPlaceholder`；首字到达前译文区保持干净空白，悬浮窗“仅译文”模式仅展示已有正式译文或非空草稿的段落。
+    - 永不发射 `text == ""` 的 `LiveTranslationDraft`；任何流式更新期间若 `partialText.count < latestDisplayedDraftText.count`，暂不覆盖屏幕已有译文，待新流长度追平后再平滑续写；partial 完成时一次落定结果，partial 失败时保留已有可见草稿不闪白。
+- **预计工期**：1.5～2 个开发日。
+
 ### 3.4 Feature `1.1.12`：更新跨年计费日历规则并完善 API 配置即时持久化与清理（[#90](https://github.com/aquilasky/stt/issues/90)）
 
 - **问题根因**：
@@ -150,6 +176,31 @@
   - 用户真实低音量网课外放 / 远距轻声讲话手工验收。
 - **预计工期**：1.5～2 个开发日。
 
+### 5.5 Feature `1.3.4`：100% 云端断句 + 稳定前缀子句/分块预译 + 零 `…` 不回缩平滑交接（[#110](https://github.com/aquilasky/stt/issues/110)）
+
+- **问题根因（基于 `1.3.3` 实测反馈）**：
+  1. 本地自动切句与 `SmartSegmenter` 在复杂讲课语境下仍可能打碎云端原本完整的语义句；回到严格 1:1 云端断句最忠实于 ASR 语义边界。
+  2. 在纯定稿驱动模式下，讲者连续说长句时若直到云端 `sentence_end == true` 才首次翻译，首译等待过长；而首字前的 `…` 呼吸占位在视觉上造成干扰。
+- **核心机制**：
+  - **100% 云端原生断句（移除本地切段）**：
+    - `TranscriptStabilizer` 恢复严格 1:1 云端断句（1 个云端 `providerSentenceID` == 1 个 `CaptionSegment`），仅在云端 `.final`（`sentence_end == true`）或任务边界 `finalizeProviderTask()` 定稿。
+    - 移除 `SmartSegmenter.swift`（及 `SmartSegmenterTests.swift`）以及 `AppState` 中的 `pendingMicroIntroTask` / `pendingPunctuatedCommitTask`。
+    - 保留 `TranscriptEvent.partial(..., stablePrefixText:)`，UI 原文实时展示完整 `sentence.text + stash`（0ms 延迟），同时在 `TranscriptStabilizer.stabilizedTextBySegmentID` 仅追踪已稳定前缀（纯 `stash` 不入表）。
+  - **稳定前缀子句/分块预译（`LiveTranslationCoordinator`）**：
+    - `.provisional` 阶段完全忽略预测 `stash`（稳定前缀为空时 0 请求）；仅当稳定前缀跨过有意义子句/分块门限时调度预译：
+      - 首轮预译：稳定前缀以子句/句末标点结尾且达 `>= 3` 西文词或 `>= 5` CJK 字，或达到 `latinWords/6 + cjkChars/10 >= 1.0`；
+      - 后续轮次：相对上次派发的稳定前缀净增量在标点处达 `>= 4` 西文词或 `>= 6` CJK 字，或达到 `deltaLatin/7 + deltaCJK/12 >= 1.0`；
+    - 调度等待 `max(350ms 防抖, 距上次预译启动的 1.5s 剩余冷却)`，且仅预测 `stash` 变化不重置稳定前缀防抖计时器；
+    - **绝不中途掐断在途 partial SSE 流**：已有在途预译流时让其完整跑完并上屏（保留已计费 Token），完成后按最新稳定前缀重新评估是否调度下一轮；
+    - **定稿三分支无损收敛**：
+      1. 已完成预译与 `final` 原文完全一致 → 0 额外请求、0ms 直接提升为正式译文；
+      2. 在途预译原文与 `final` 完全一致 → 原地收编（`adoptedFinalRevision`），完成后直接定稿，0 重复请求（失败时自动 1 次权威回退）；
+      3. `final` 新增尾词或尚未预译 → 取消被替代的预译流并入队 1 次权威 `final` SSE 流。
+  - **零 `…` 占位 + 不回缩平滑交接**：
+    - 彻底移除 `BreathingTranslationPlaceholder` 与 `showsAwaitingPlaceholder`；首字到达前译文区保持干净空白，悬浮窗“仅译文”模式仅展示已有正式译文或非空草稿的段落。
+    - 永不发射 `text == ""` 的 `LiveTranslationDraft`；任何流式更新期间若 `partialText.count < latestDisplayedDraftText.count`，暂不覆盖屏幕已有译文，待新流长度追平后再平滑续写；partial 完成时一次落定结果，partial 失败时保留已有可见草稿不闪白。
+- **预计工期**：1.5～2 个开发日。
+
 ---
 
 ## 4. 阶段二：低延迟实时流式翻译（`1.2.0` / [#91](https://github.com/aquilasky/stt/issues/91)）
@@ -169,7 +220,7 @@
 
 ---
 
-## 5. 阶段三：借鉴 `linguine-live-translate` 的架构演进（`1.3.0` ～ `1.3.3`）
+## 5. 阶段三：借鉴 `linguine-live-translate` 的架构演进（`1.3.0` ～ `1.3.4`）
 
 `1.2.0` 正式发布并稳定运行后，按单 Feature 顺序推进以下三项核心演进：
 
@@ -221,6 +272,31 @@
     - 严禁将已有非空草稿覆盖回 `""` / `…`：`isAwaitingFirstToken: true` 仅在首次等待首包且 `existingText.isEmpty` 时发射一次，随后译文单向平滑生长至 `.completed`。
 - **预计工期**：1.5～2 个开发日。
 
+### 5.5 Feature `1.3.4`：100% 云端断句 + 稳定前缀子句/分块预译 + 零 `…` 不回缩平滑交接（[#110](https://github.com/aquilasky/stt/issues/110)）
+
+- **问题根因（基于 `1.3.3` 实测反馈）**：
+  1. 本地自动切句与 `SmartSegmenter` 在复杂讲课语境下仍可能打碎云端原本完整的语义句；回到严格 1:1 云端断句最忠实于 ASR 语义边界。
+  2. 在纯定稿驱动模式下，讲者连续说长句时若直到云端 `sentence_end == true` 才首次翻译，首译等待过长；而首字前的 `…` 呼吸占位在视觉上造成干扰。
+- **核心机制**：
+  - **100% 云端原生断句（移除本地切段）**：
+    - `TranscriptStabilizer` 恢复严格 1:1 云端断句（1 个云端 `providerSentenceID` == 1 个 `CaptionSegment`），仅在云端 `.final`（`sentence_end == true`）或任务边界 `finalizeProviderTask()` 定稿。
+    - 移除 `SmartSegmenter.swift`（及 `SmartSegmenterTests.swift`）以及 `AppState` 中的 `pendingMicroIntroTask` / `pendingPunctuatedCommitTask`。
+    - 保留 `TranscriptEvent.partial(..., stablePrefixText:)`，UI 原文实时展示完整 `sentence.text + stash`（0ms 延迟），同时在 `TranscriptStabilizer.stabilizedTextBySegmentID` 仅追踪已稳定前缀（纯 `stash` 不入表）。
+  - **稳定前缀子句/分块预译（`LiveTranslationCoordinator`）**：
+    - `.provisional` 阶段完全忽略预测 `stash`（稳定前缀为空时 0 请求）；仅当稳定前缀跨过有意义子句/分块门限时调度预译：
+      - 首轮预译：稳定前缀以子句/句末标点结尾且达 `>= 3` 西文词或 `>= 5` CJK 字，或达到 `latinWords/6 + cjkChars/10 >= 1.0`；
+      - 后续轮次：相对上次派发的稳定前缀净增量在标点处达 `>= 4` 西文词或 `>= 6` CJK 字，或达到 `deltaLatin/7 + deltaCJK/12 >= 1.0`；
+    - 调度等待 `max(350ms 防抖, 距上次预译启动的 1.5s 剩余冷却)`，且仅预测 `stash` 变化不重置稳定前缀防抖计时器；
+    - **绝不中途掐断在途 partial SSE 流**：已有在途预译流时让其完整跑完并上屏（保留已计费 Token），完成后按最新稳定前缀重新评估是否调度下一轮；
+    - **定稿三分支无损收敛**：
+      1. 已完成预译与 `final` 原文完全一致 → 0 额外请求、0ms 直接提升为正式译文；
+      2. 在途预译原文与 `final` 完全一致 → 原地收编（`adoptedFinalRevision`），完成后直接定稿，0 重复请求（失败时自动 1 次权威回退）；
+      3. `final` 新增尾词或尚未预译 → 取消被替代的预译流并入队 1 次权威 `final` SSE 流。
+  - **零 `…` 占位 + 不回缩平滑交接**：
+    - 彻底移除 `BreathingTranslationPlaceholder` 与 `showsAwaitingPlaceholder`；首字到达前译文区保持干净空白，悬浮窗“仅译文”模式仅展示已有正式译文或非空草稿的段落。
+    - 永不发射 `text == ""` 的 `LiveTranslationDraft`；任何流式更新期间若 `partialText.count < latestDisplayedDraftText.count`，暂不覆盖屏幕已有译文，待新流长度追平后再平滑续写；partial 完成时一次落定结果，partial 失败时保留已有可见草稿不闪白。
+- **预计工期**：1.5～2 个开发日。
+
 ---
 
 ## 6. 对 `linguine-live-translate` 设计的取舍对照（防过度工程化边界）
@@ -232,10 +308,10 @@
 | 语音频带比 + ZCR + Minimum Statistics 防底噪锁死 | **采纳**（`1.1.13` / #53） | 直接根治已复现的持续低音量误待机缺陷，计算开销极低 |
 | Qwen Audio 3.1 `stash` / `heartbeat` 分流解析 | **采纳**（`1.1.10` / #89） | 当前默认模型即为 3.1，属于真实协议合同缺口 |
 | 执行期动态读取滑动双语窗口 + `revision` + 停机排空闭环 | **采纳**（`1.1.11` / #83 & `1.2.0` / #91） | 直接解决上下文空译文、停机卡 `.translating` 与流式竞态 |
-| 活跃段 `maxReachedHeight` 锁 + 首字前单行等高占位 | **采纳**（`1.2.0` / #91） | 极简 UI 约束即可消除流式译文造成的视口抖动 |
+| 活跃段 `maxReachedHeight` 锁 + 首字前单行等高占位 | **演进**（`1.2.0` / #91 → `1.3.4` / #110） | `1.2.0` 引入高度锁与 `…` 占位；`1.3.4` 保留高度锁并彻底移除 `…` 占位、改用不回缩平滑交接 |
 | 采样环形缓冲 + ~4x 节流回放 + 后缀-前缀去重 | **采纳**（`1.3.0` / #92） | 解决长时课堂偶发断网丢句痛点，音频仍仅驻留内存不落盘 |
 | 专用 WebSocket 超时 + 周期 `Ping` 看门狗 + 网络恢复 0ms 唤醒 + 动态攒批 | **采纳**（`1.3.0` / #92） | 快速掐断校园网半开黑洞（6～12s 内感知）并加速积压排空，且音频上行脱离 `@MainActor` |
-| `SmartSegmenter` 软/硬上限切分与微短引子合并 | **采纳**（`1.3.1` / #93） | 解决课堂 20s+ 长从句不切段与口头禅碎行痛点 |
+| `SmartSegmenter` 软/硬上限切分与微短引子合并 | **已于 `1.3.4` 移除**（`1.3.1` / #93 → `1.3.4` / #110） | `1.3.4` 回归 100% 云端原生断句 + 稳定前缀子句/分块预译，避免本地切段打碎完整语义句 |
 | SQLite WAL 单段增量存储 + FTS 检索 + `userEdited` 校对 | **采纳**（`1.3.2` / #94） | 消除全量重写 `Sessions.json` 写放大并满足课后复习检索需求 |
 | 多供应商通用协议网关 + NewAPI HTTP WAV 二级自动降级 | **不采纳** | 违反 `AGENTS.md`“不为单实现预设计复杂工厂/静默回退 Provider”原则 |
 | 本地 512 点 FFT 维纳谱减强降噪（`STRONG_RNNOISE`） | **暂不采纳** | 易引入语音失真并改变云端大模型 ASR 预期的声学分布 |

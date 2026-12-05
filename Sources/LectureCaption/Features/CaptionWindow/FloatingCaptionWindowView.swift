@@ -173,14 +173,6 @@ private struct FloatingCaptionSegmentView: View {
         mode != .sourceOnly && CaptionHeightLockState.isLocked(segment: segment, liveDraft: liveDraft)
     }
 
-    private var showsAwaitingPlaceholder: Bool {
-        guard segment.translatedText == nil else { return false }
-        if let liveDraft, !liveDraft.text.isEmpty {
-            return false
-        }
-        return liveDraft?.isAwaitingFirstToken == true || segment.state == .translating
-    }
-
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
             if showsTimestamps, let sessionStartedAt {
@@ -208,13 +200,6 @@ private struct FloatingCaptionSegmentView: View {
                         .font(.system(size: translationFontSize, weight: .medium))
                         .foregroundStyle(.white.opacity(segment.state == .provisional ? 0.68 : 0.80))
                         .fixedSize(horizontal: false, vertical: true)
-                    Color.clear.frame(height: 1).id(FloatingCaptionTextAnchor.translation(segment.id))
-                } else if showsAwaitingPlaceholder {
-                    BreathingTranslationPlaceholder(
-                        fontSize: translationFontSize,
-                        alignment: .leading,
-                        color: .white.opacity(0.66)
-                    )
                     Color.clear.frame(height: 1).id(FloatingCaptionTextAnchor.translation(segment.id))
                 }
             }

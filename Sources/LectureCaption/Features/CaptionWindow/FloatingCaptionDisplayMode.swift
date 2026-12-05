@@ -40,11 +40,7 @@ enum FloatingCaptionDisplayMode: String, CaseIterable, Identifiable, Sendable {
             matchingSegments = segments
         case .translationOnly:
             matchingSegments = segments.filter { segment in
-                if segment.translatedText != nil { return true }
-                if let draft = liveDrafts[segment.id], (!draft.text.isEmpty || draft.isAwaitingFirstToken) {
-                    return true
-                }
-                return segment.state == .translating
+                segment.translatedText != nil || (liveDrafts[segment.id]?.text.isEmpty == false)
             }
         }
 
