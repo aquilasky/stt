@@ -33,6 +33,7 @@ actor LiveTranslationCoordinator {
         var lastPartialStartedAt: ContinuousClock.Instant?
 
         var partialDebounceTask: Task<Void, Never>?
+        var partialDebounceToken: Int = 0
         var partialStreamTask: Task<Void, Never>?
         var inFlightPartialRevision: Int?
         var inFlightPartialSourceText: String?
@@ -148,14 +149,21 @@ actor LiveTranslationCoordinator {
         var immediateEvents: [LiveTranslationEvent] = []
         let presentIDs = Set(segments.map(\.id))
 
+        var removedFinalTracker = false
         for segmentID in Array(trackers.keys) where !presentIDs.contains(segmentID) {
             if let removed = trackers.removeValue(forKey: segmentID) {
                 removed.partialDebounceTask?.cancel()
                 removed.partialStreamTask?.cancel()
+                if removed.isFinalQueuedOrRunning {
+                    removedFinalTracker = true
+                }
                 if !removed.latestDisplayedDraftText.isEmpty {
                     immediateEvents.append(.draftCleared(segmentID: segmentID))
                 }
             }
+        }
+        if removedFinalTracker {
+            notifyDrainWaitersIfIdle()
         }
 
         let orderedSegments = segments.sorted { $0.sequence < $1.sequence }
@@ -171,10 +179,31 @@ actor LiveTranslationCoordinator {
 
             var tracker = trackers[segment.id] ?? SegmentTracker()
 
-            if segment.translatedText != nil
+            if segment.userEdited
+                || segment.translatedText != nil
                 || segment.state == .completed
-                || segment.state == .translationFailed
-                || alreadyTranslatedSegmentIDs.contains(segment.id) {
+                || segment.state == .translationFailed {
+                let hadAdoptedFinal = (tracker.adoptedFinalRevision != nil)
+                cancelPartialTasks(on: &tracker)
+                tracker.finalHandled = true
+                tracker.latestDisplayedDraftText = ""
+                if hadAdoptedFinal {
+                    tracker.isFinalQueuedOrRunning = false
+                }
+                trackers[segment.id] = tracker
+                if hadAdoptedFinal {
+                    notifyDrainWaitersIfIdle()
+                }
+                continue
+            }
+
+            if tracker.adoptedFinalRevision != nil {
+                tracker.latestContext = context
+                trackers[segment.id] = tracker
+                continue
+            }
+
+            if alreadyTranslatedSegmentIDs.contains(segment.id) {
                 cancelPartialTasks(on: &tracker)
                 tracker.finalHandled = true
                 trackers[segment.id] = tracker
@@ -188,6 +217,7 @@ actor LiveTranslationCoordinator {
 
             tracker.partialDebounceTask?.cancel()
             tracker.partialDebounceTask = nil
+            tracker.partialDebounceToken &+= 1
 
             let trimmedSource = segment.sourceText.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmedSource.isEmpty else {
@@ -345,6 +375,7 @@ actor LiveTranslationCoordinator {
         } else if stableTextChanged {
             tracker.partialDebounceTask?.cancel()
             tracker.partialDebounceTask = nil
+            tracker.partialDebounceToken &+= 1
         }
 
         trackers[segment.id] = tracker
@@ -356,6 +387,8 @@ actor LiveTranslationCoordinator {
         generation expectedGeneration: Int
     ) {
         tracker.partialDebounceTask?.cancel()
+        tracker.partialDebounceToken &+= 1
+        let token = tracker.partialDebounceToken
         let delay = nextPartialDelay(lastPartialStartedAt: tracker.lastPartialStartedAt)
         tracker.partialDebounceTask = Task { [weak self] in
             if delay > .zero {
@@ -366,7 +399,7 @@ actor LiveTranslationCoordinator {
                 }
             }
             guard !Task.isCancelled else { return }
-            await self?.firePartialDebounce(segmentID: segmentID, generation: expectedGeneration)
+            await self?.firePartialDebounce(segmentID: segmentID, token: token, generation: expectedGeneration)
         }
     }
 
@@ -382,9 +415,11 @@ actor LiveTranslationCoordinator {
         return max(debounce, remainingCooldown)
     }
 
-    private func firePartialDebounce(segmentID: UUID, generation expectedGeneration: Int) {
-        guard generation == expectedGeneration,
-              var tracker = trackers[segmentID] else {
+    private func firePartialDebounce(segmentID: UUID, token: Int, generation expectedGeneration: Int) {
+        guard !Task.isCancelled,
+              generation == expectedGeneration,
+              var tracker = trackers[segmentID],
+              tracker.partialDebounceToken == token else {
             return
         }
         tracker.partialDebounceTask = nil
@@ -498,11 +533,18 @@ actor LiveTranslationCoordinator {
             switch result {
             case let .success(translation):
                 guard !Task.isCancelled else { return }
-                tracker.isFinalQueuedOrRunning = false
+                // Keep `isFinalQueuedOrRunning = true` across `await onEvent?` so `drain()` never
+                // returns before `@MainActor` applies `.finalTranslated`.
                 tracker.latestDisplayedDraftText = ""
                 trackers[segmentID] = tracker
                 await onEvent?(.finalTranslated(segmentID: segmentID, text: translation.text))
-                notifyDrainWaitersIfIdle()
+                if generation == expectedGeneration {
+                    if var updated = trackers[segmentID], updated.revision == revision {
+                        updated.isFinalQueuedOrRunning = false
+                        trackers[segmentID] = updated
+                    }
+                    notifyDrainWaitersIfIdle()
+                }
 
             case .failure:
                 guard !Task.isCancelled else { return }
@@ -611,6 +653,7 @@ actor LiveTranslationCoordinator {
     private func cancelPartialTasks(on tracker: inout SegmentTracker) {
         tracker.partialDebounceTask?.cancel()
         tracker.partialDebounceTask = nil
+        tracker.partialDebounceToken &+= 1
         tracker.partialStreamTask?.cancel()
         tracker.partialStreamTask = nil
         tracker.inFlightPartialRevision = nil

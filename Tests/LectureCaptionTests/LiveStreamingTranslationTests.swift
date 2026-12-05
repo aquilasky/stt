@@ -278,6 +278,9 @@ struct LiveStreamingTranslationTests {
         #expect(await provider1.receivedSourceTexts == ["Today we study gradient descent."])
 
         // --- Case 2a: In-flight partial matches final sourceText -> adopted with 0 duplicate calls! ---
+        // Also verify subsequent `observe()` with `state: .translating` + `alreadyTranslatedSegmentIDs: [seg2ID]`
+        // (matching real AppState flow when the next sentence arrives or stopSession syncs) keeps the adopted
+        // stream alive AND `drain()` waits until `onEvent(.finalTranslated)` finishes!
         let provider2 = GateControlledStreamingProvider(outcomes: [
             .success(chunks: ["梯度", "下降", "平稳收敛。"])
         ])
@@ -286,7 +289,12 @@ struct LiveStreamingTranslationTests {
             provider: provider2,
             partialDebounceInterval: .milliseconds(20),
             partialCooldownInterval: .milliseconds(100),
-            onEvent: { await collector2.append($0) }
+            onEvent: { event in
+                if case .finalTranslated = event {
+                    try? await Task.sleep(for: .milliseconds(35))
+                }
+                await collector2.append(event)
+            }
         )
         let seg2ID = UUID()
         _ = await coord2.observe(
@@ -302,13 +310,29 @@ struct LiveStreamingTranslationTests {
             context: context
         )
         #expect(immediate2 == [.finalStarted(segmentID: seg2ID)])
-        // Must NOT cancel or start a duplicate call!
+
+        // Regression check: subsequent observe() while adopted stream is in-flight with `state: .translating`
+        // + `alreadyTranslatedSegmentIDs: [seg2ID]` + a new provisional sentence MUST NOT cancel or deadlock drain()!
+        let nextProvisional = CaptionSegment(sequence: 1, sourceText: "Next", startedAt: 2.0, state: .provisional)
+        let immediate2FollowUp = await coord2.observe(
+            segments: [
+                CaptionSegment(id: seg2ID, sequence: 0, sourceText: "Gradient descent converges smoothly.", startedAt: 0, endedAt: 1.8, state: .translating),
+                nextProvisional
+            ],
+            stabilizedProvisionalTexts: [:],
+            context: context,
+            alreadyTranslatedSegmentIDs: [seg2ID]
+        )
+        #expect(immediate2FollowUp.isEmpty)
         #expect(await provider2.startedCount == 1)
         #expect(await provider2.cancelledCount == 0)
 
         await provider2.releaseNext()
         #expect(await coord2.drain(timeout: .seconds(2)))
         #expect(await provider2.startedCount == 1)
+        #expect(await provider2.cancelledCount == 0)
+        // Because `drain()` waits until `onEvent(.finalTranslated)` finishes (even with the 35ms sleep inside onEvent),
+        // `.finalTranslated` MUST already be recorded in `collector2.events` the instant `drain()` returns!
         #expect(await collector2.events.contains(.finalTranslated(segmentID: seg2ID, text: "梯度下降平稳收敛。")))
 
         // --- Case 2b: Adopted in-flight partial fails -> 1x authoritative fallback on finalWorker succeeds! ---
