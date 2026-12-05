@@ -9,10 +9,10 @@ import Testing
 struct LiveStreamingTranslationTests {
     @Test @MainActor func sourcePipelineZeroDifferenceWithOrWithoutLiveTranslation() async throws {
         let events: [TranscriptEvent] = [
-            .partial(providerSentenceID: "s1", text: "Today we", startedAt: 0.2),
-            .partial(providerSentenceID: "s1", text: "Today we study gradient", startedAt: 0.2),
-            .final(providerSentenceID: "s1", text: "Today we study gradient descent.", startedAt: 0.2, endedAt: 1.8),
-            .partial(providerSentenceID: "s2", text: "It converges", startedAt: 2.0),
+            .partial(providerSentenceID: "s1", text: "Today we", startedAt: 0.2, stablePrefixText: ""),
+            .partial(providerSentenceID: "s1", text: "Today we study gradient descent, and more", startedAt: 0.2, stablePrefixText: "Today we study gradient descent,"),
+            .final(providerSentenceID: "s1", text: "Today we study gradient descent, and more details.", startedAt: 0.2, endedAt: 1.8),
+            .partial(providerSentenceID: "s2", text: "It converges", startedAt: 2.0, stablePrefixText: "It converges"),
             .final(providerSentenceID: "s2", text: "It converges quickly.", startedAt: 2.0, endedAt: 3.1)
         ]
 
@@ -23,12 +23,14 @@ struct LiveStreamingTranslationTests {
             baselineSnapshots.append(baselineStabilizer.apply(event))
         }
 
-        // Commit-driven SSE path observing snapshots.
+        // Stabilized-prefix pre-translation path observing snapshots.
         var liveStabilizer = TranscriptStabilizer()
         let provider = ControlledStreamingProvider(defaultChunks: ["实时", "译文"], chunkDelay: .milliseconds(10))
         let collector = LiveEventCollector()
         let coordinator = LiveTranslationCoordinator(
             provider: provider,
+            partialDebounceInterval: .milliseconds(25),
+            partialCooldownInterval: .milliseconds(100),
             onEvent: { event in
                 await collector.append(event)
             }
@@ -38,13 +40,17 @@ struct LiveStreamingTranslationTests {
         for event in events {
             let snapshot = liveStabilizer.apply(event)
             liveSnapshots.append(snapshot)
-            _ = await coordinator.observe(
+            let immediate = await coordinator.observe(
                 segments: snapshot,
+                stabilizedProvisionalTexts: liveStabilizer.stabilizedTextBySegmentID,
                 context: defaultContextSnapshot()
             )
-            try await Task.sleep(for: .milliseconds(20))
+            for evt in immediate {
+                await collector.append(evt)
+            }
+            try await Task.sleep(for: .milliseconds(45))
         }
-        _ = await coordinator.drain(timeout: .seconds(2))
+        #expect(await coordinator.drain(timeout: .seconds(2)))
 
         // Every intermediate and final snapshot must match 100% in source fields & commit timing.
         #expect(liveSnapshots.count == baselineSnapshots.count)
@@ -59,67 +65,495 @@ struct LiveStreamingTranslationTests {
             }
         }
 
-        // Strictly 1 LLM call per committed sentence (0 calls for provisional updates).
-        #expect(await provider.receivedSourceTexts == [
-            "Today we study gradient descent.",
-            "It converges quickly."
-        ])
         let emittedEvents = await collector.events
         #expect(emittedEvents.contains {
             if case .draftUpdated = $0 { return true }
             return false
         })
+        #expect(emittedEvents.allSatisfy { event in
+            if case let .draftUpdated(_, draft) = event {
+                return !draft.text.isEmpty && !draft.isAwaitingFirstToken
+            }
+            return true
+        })
     }
 
-    @Test func provisionalUpdatesMakeZeroLLMApiCallsUntilCommitted() async throws {
-        let provider = ControlledStreamingProvider(defaultChunks: ["梯度", "下降", "收敛。"], chunkDelay: .milliseconds(5))
+    @Test func meaningfulChunkGateThresholdsForEnglishCJKAndMixed() {
+        // Empty / identical rejected.
+        #expect(!LiveTranslationCoordinator.shouldSchedulePartial(stableText: "", lastDispatched: ""))
+        #expect(!LiveTranslationCoordinator.shouldSchedulePartial(stableText: "   ", lastDispatched: ""))
+        #expect(!LiveTranslationCoordinator.shouldSchedulePartial(stableText: "Today we study,", lastDispatched: "Today we study,"))
+
+        // First partial — punctuated clause boundary (>= 3 Latin words or >= 5 CJK chars).
+        #expect(!LiveTranslationCoordinator.shouldSchedulePartial(stableText: "Hello world,", lastDispatched: ""))
+        #expect(LiveTranslationCoordinator.shouldSchedulePartial(stableText: "Today we study,", lastDispatched: ""))
+        #expect(LiveTranslationCoordinator.shouldSchedulePartial(stableText: "Today we study,\"", lastDispatched: ""))
+        #expect(LiveTranslationCoordinator.shouldSchedulePartial(stableText: "Today we study:", lastDispatched: ""))
+        #expect(LiveTranslationCoordinator.shouldSchedulePartial(stableText: "Today we study;", lastDispatched: ""))
+        #expect(LiveTranslationCoordinator.shouldSchedulePartial(stableText: "Today we study—", lastDispatched: ""))
+        #expect(!LiveTranslationCoordinator.shouldSchedulePartial(stableText: "今天学习，", lastDispatched: ""))
+        #expect(LiveTranslationCoordinator.shouldSchedulePartial(stableText: "今天我们学习，", lastDispatched: ""))
+        #expect(LiveTranslationCoordinator.shouldSchedulePartial(stableText: "今天我们学习。”", lastDispatched: ""))
+
+        // First partial — unpunctuated chunk (>= 6 Latin words or >= 10 CJK chars or proportional >= 1.0).
+        #expect(!LiveTranslationCoordinator.shouldSchedulePartial(stableText: "one two three four five", lastDispatched: ""))
+        #expect(LiveTranslationCoordinator.shouldSchedulePartial(stableText: "one two three four five six", lastDispatched: ""))
+        #expect(!LiveTranslationCoordinator.shouldSchedulePartial(stableText: "今天我们学习梯度下", lastDispatched: ""))
+        #expect(LiveTranslationCoordinator.shouldSchedulePartial(stableText: "今天我们学习梯度下降算", lastDispatched: ""))
+        #expect(LiveTranslationCoordinator.shouldSchedulePartial(stableText: "today we study 梯度下降算", lastDispatched: "")) // 3/6 + 5/10 = 1.0
+
+        // Subsequent partial — punctuated boundary requires delta >= 4 Latin words or >= 6 CJK chars.
+        let prevEn = "Today we study,"
+        #expect(!LiveTranslationCoordinator.shouldSchedulePartial(stableText: "Today we study, gradient descent now,", lastDispatched: prevEn)) // +3w
+        #expect(LiveTranslationCoordinator.shouldSchedulePartial(stableText: "Today we study, gradient descent optimization now,", lastDispatched: prevEn)) // +4w
+
+        let prevZh = "今天我们学习，"
+        #expect(!LiveTranslationCoordinator.shouldSchedulePartial(stableText: "今天我们学习，梯度下降算，", lastDispatched: prevZh)) // +5c
+        #expect(LiveTranslationCoordinator.shouldSchedulePartial(stableText: "今天我们学习，梯度下降算法，", lastDispatched: prevZh)) // +6c
+
+        // Subsequent partial — unpunctuated requires delta >= 7 Latin words or >= 12 CJK chars.
+        #expect(!LiveTranslationCoordinator.shouldSchedulePartial(stableText: "Today we study, a b c d e f", lastDispatched: prevEn)) // +6w
+        #expect(LiveTranslationCoordinator.shouldSchedulePartial(stableText: "Today we study, a b c d e f g", lastDispatched: prevEn)) // +7w
+        #expect(!LiveTranslationCoordinator.shouldSchedulePartial(stableText: "今天我们学习，一二三四五六七八九十一", lastDispatched: prevZh)) // +11c
+        #expect(LiveTranslationCoordinator.shouldSchedulePartial(stableText: "今天我们学习，一二三四五六七八九十一二", lastDispatched: prevZh)) // +12c
+    }
+
+    @Test func pureQwenStashUpdatesTriggerZeroDeepSeekCallsAndDoNotStarveStableDebounce() async throws {
+        let provider = ControlledStreamingProvider(defaultChunks: ["今天", "我们", "学习。"], chunkDelay: .milliseconds(5))
         let collector = LiveEventCollector()
         let coordinator = LiveTranslationCoordinator(
             provider: provider,
+            partialDebounceInterval: .milliseconds(70),
+            partialCooldownInterval: .milliseconds(250),
             onEvent: { event in
                 await collector.append(event)
             }
         )
 
-        let segmentID = UUID()
+        var stabilizer = TranscriptStabilizer()
         let context = defaultContextSnapshot()
 
-        // Multiple provisional revisions over an extended duration must produce 0 translation API calls and 0 events.
-        for text in ["Grad", "Gradient", "Gradient descent", "Gradient descent converges"] {
+        // Pure speculative stash (`stablePrefixText: ""`), even with long multi-clause text -> 0 DeepSeek calls!
+        for stash in [
+            "Today we study gradient descent,",
+            "Today we study gradient descent, momentum, and adaptive schedules in deep neural networks.",
+            "今天我们学习梯度下降算法，以及它在深度神经网络中的收敛性质。"
+        ] {
+            let snapshot = stabilizer.apply(.partial(
+                providerSentenceID: "s1",
+                text: stash,
+                startedAt: 0,
+                stablePrefixText: ""
+            ))
             let immediate = await coordinator.observe(
-                segments: [CaptionSegment(id: segmentID, sequence: 0, sourceText: text, startedAt: 0, state: .provisional)],
+                segments: snapshot,
+                stabilizedProvisionalTexts: stabilizer.stabilizedTextBySegmentID,
                 context: context
             )
             #expect(immediate.isEmpty)
-            try await Task.sleep(for: .milliseconds(80))
+            try await Task.sleep(for: .milliseconds(90))
         }
 
         #expect(await provider.receivedSourceTexts.isEmpty)
         #expect(await collector.events.isEmpty)
 
-        // The moment the segment commits, exactly 1 authoritative SSE stream runs.
-        let immediateOnCommit = await coordinator.observe(
-            segments: [CaptionSegment(id: segmentID, sequence: 0, sourceText: "Gradient descent converges.", startedAt: 0, endedAt: 1.5, state: .committed)],
-            context: context
-        )
-        #expect(immediateOnCommit.contains(.finalStarted(segmentID: segmentID)))
-        #expect(immediateOnCommit.contains {
-            if case let .draftUpdated(id, draft) = $0 {
-                return id == segmentID && draft.isAwaitingFirstToken && draft.text.isEmpty
-            }
-            return false
-        })
+        // Once `sentence.text` stabilizes a comma clause, continuous `stash` updates MUST NOT starve the 70ms debounce!
+        for stashTail in [" gradient", " gradient des", " gradient descent", " gradient descent in"] {
+            let snapshot = stabilizer.apply(.partial(
+                providerSentenceID: "s1",
+                text: "Today we study," + stashTail,
+                startedAt: 0,
+                stablePrefixText: "Today we study,"
+            ))
+            _ = await coordinator.observe(
+                segments: snapshot,
+                stabilizedProvisionalTexts: stabilizer.stabilizedTextBySegmentID,
+                context: context
+            )
+            try await Task.sleep(for: .milliseconds(30))
+        }
 
-        #expect(await coordinator.drain(timeout: .seconds(2)))
-        #expect(await provider.receivedSourceTexts == ["Gradient descent converges."])
-        #expect(await collector.events.contains(.finalTranslated(segmentID: segmentID, text: "梯度下降收敛。")))
+        try await waitUntilAsync(timeout: .seconds(2), description: "stable clause pre-translated despite stash churn") {
+            await provider.receivedSourceTexts == ["Today we study,"]
+        }
     }
 
-    @Test @MainActor func zeroRevertToEllipsisInvariantAcrossStreamingAndTransientRetry() async throws {
-        // Verify coordinator + AppState NEVER revert visible draft text back to "" / isAwaitingFirstToken: true.
-        let transport = TransientMidStreamRetryTransport(
+    @Test func stabilizedPrefixPreTranslationRespectsDebounceCooldownAndNeverCancelsInFlight() async throws {
+        let provider = GateControlledStreamingProvider(outcomes: [
+            .success(chunks: ["今天", "我们", "学习，"]),
+            .success(chunks: ["今天", "我们", "学习，", "梯度", "下降", "以及", "收敛", "性质。"])
+        ])
+        let collector = LiveEventCollector()
+        let coordinator = LiveTranslationCoordinator(
+            provider: provider,
+            partialDebounceInterval: .milliseconds(50),
+            partialCooldownInterval: .milliseconds(300),
+            onEvent: { event in
+                await collector.append(event)
+            }
+        )
+
+        let segID = UUID()
+        let context = defaultContextSnapshot()
+
+        // Step 1: Stabilized comma clause (>= 3w) triggers Round 1 after 50ms debounce.
+        let round1Source = "Today we study,"
+        let seg1 = CaptionSegment(id: segID, sequence: 0, sourceText: round1Source + " grad", startedAt: 0, state: .provisional)
+        _ = await coordinator.observe(
+            segments: [seg1],
+            stabilizedProvisionalTexts: [segID: round1Source],
+            context: context
+        )
+        try await waitUntilAsync(timeout: .seconds(2), description: "round 1 partial started") {
+            await provider.startedCount == 1
+        }
+        let round1StartedAt = try #require(await provider.startInstants.first)
+
+        // Step 2: While Round 1 is STILL IN-FLIGHT, stabilized text grows by +8 words!
+        // Coordinator MUST NOT cancel Round 1 or launch a 2nd concurrent stream.
+        let round2Source = "Today we study, stochastic gradient descent and adaptive momentum schedules today"
+        let seg1Grown = CaptionSegment(id: segID, sequence: 0, sourceText: round2Source, startedAt: 0, state: .provisional)
+        _ = await coordinator.observe(
+            segments: [seg1Grown],
+            stabilizedProvisionalTexts: [segID: round2Source],
+            context: context
+        )
+        try await Task.sleep(for: .milliseconds(80))
+        #expect(await provider.startedCount == 1)
+        #expect(await provider.cancelledCount == 0)
+
+        // Step 3: Release Round 1 -> completes and then schedules Round 2 honoring the 300ms cooldown.
+        await provider.releaseNext()
+        try await waitUntilAsync(timeout: .seconds(2), description: "round 1 draft settled") {
+            await collector.draftTexts(for: segID).contains("今天我们学习，")
+        }
+
+        // Wait for Round 2 to start after remaining cooldown elapses.
+        try await waitUntilAsync(timeout: .seconds(2), description: "round 2 started after cooldown") {
+            await provider.startedCount == 2
+        }
+        let starts = await provider.startInstants
+        #expect(starts.count == 2)
+        let elapsedBetweenStarts = starts[1] - round1StartedAt
+        #expect(elapsedBetweenStarts >= .milliseconds(250))
+        #expect(await provider.cancelledCount == 0)
+        #expect(await provider.receivedSourceTexts == [round1Source, round2Source])
+
+        await provider.releaseNext()
+        try await waitUntilAsync(timeout: .seconds(2), description: "round 2 draft settled") {
+            await collector.draftTexts(for: segID).last == "今天我们学习，梯度下降以及收敛性质。"
+        }
+    }
+
+    @Test func exactMatchFinalPromotesCompletedAndInFlightPartialWithZeroDuplicatesAndChangedFinalReStreams() async throws {
+        let context = defaultContextSnapshot()
+
+        // --- Case 1: Completed partial matches final sourceText -> 0 extra API calls, 0ms synchronous promotion! ---
+        let provider1 = ControlledStreamingProvider(
+            responsesBySource: ["Today we study gradient descent.": ["今天我们学习梯度下降。"]],
+            chunkDelay: .milliseconds(5)
+        )
+        let collector1 = LiveEventCollector()
+        let coord1 = LiveTranslationCoordinator(
+            provider: provider1,
+            partialDebounceInterval: .milliseconds(20),
+            partialCooldownInterval: .milliseconds(100),
+            onEvent: { await collector1.append($0) }
+        )
+        let seg1ID = UUID()
+        _ = await coord1.observe(
+            segments: [CaptionSegment(id: seg1ID, sequence: 0, sourceText: "Today we study gradient descent.", startedAt: 0, state: .provisional)],
+            stabilizedProvisionalTexts: [seg1ID: "Today we study gradient descent."],
+            context: context
+        )
+        try await waitUntilAsync(timeout: .seconds(2), description: "case 1 partial completed") {
+            await collector1.draftTexts(for: seg1ID).last == "今天我们学习梯度下降。"
+        }
+        let immediate1 = await coord1.observe(
+            segments: [CaptionSegment(id: seg1ID, sequence: 0, sourceText: "Today we study gradient descent.", startedAt: 0, endedAt: 2.0, state: .committed)],
+            context: context
+        )
+        #expect(immediate1 == [.finalTranslated(segmentID: seg1ID, text: "今天我们学习梯度下降。")])
+        #expect(await coord1.drain(timeout: .seconds(1)))
+        #expect(await provider1.receivedSourceTexts == ["Today we study gradient descent."])
+
+        // --- Case 2a: In-flight partial matches final sourceText -> adopted with 0 duplicate calls! ---
+        // Also verify subsequent `observe()` with `state: .translating` + `alreadyTranslatedSegmentIDs: [seg2ID]`
+        // (matching real AppState flow when the next sentence arrives or stopSession syncs) keeps the adopted
+        // stream alive AND `drain()` waits until `onEvent(.finalTranslated)` finishes!
+        let provider2 = GateControlledStreamingProvider(outcomes: [
+            .success(chunks: ["梯度", "下降", "平稳收敛。"])
+        ])
+        let collector2 = LiveEventCollector()
+        let coord2 = LiveTranslationCoordinator(
+            provider: provider2,
+            partialDebounceInterval: .milliseconds(20),
+            partialCooldownInterval: .milliseconds(100),
+            onEvent: { event in
+                if case .finalTranslated = event {
+                    try? await Task.sleep(for: .milliseconds(35))
+                }
+                await collector2.append(event)
+            }
+        )
+        let seg2ID = UUID()
+        _ = await coord2.observe(
+            segments: [CaptionSegment(id: seg2ID, sequence: 0, sourceText: "Gradient descent converges smoothly.", startedAt: 0, state: .provisional)],
+            stabilizedProvisionalTexts: [seg2ID: "Gradient descent converges smoothly."],
+            context: context
+        )
+        try await waitUntilAsync(timeout: .seconds(2), description: "case 2 partial started") {
+            await provider2.startedCount == 1
+        }
+        let immediate2 = await coord2.observe(
+            segments: [CaptionSegment(id: seg2ID, sequence: 0, sourceText: "Gradient descent converges smoothly.", startedAt: 0, endedAt: 1.8, state: .committed)],
+            context: context
+        )
+        #expect(immediate2 == [.finalStarted(segmentID: seg2ID)])
+
+        // Regression check: subsequent observe() while adopted stream is in-flight with `state: .translating`
+        // + `alreadyTranslatedSegmentIDs: [seg2ID]` + a new provisional sentence MUST NOT cancel or deadlock drain()!
+        let nextProvisional = CaptionSegment(sequence: 1, sourceText: "Next", startedAt: 2.0, state: .provisional)
+        let immediate2FollowUp = await coord2.observe(
+            segments: [
+                CaptionSegment(id: seg2ID, sequence: 0, sourceText: "Gradient descent converges smoothly.", startedAt: 0, endedAt: 1.8, state: .translating),
+                nextProvisional
+            ],
+            stabilizedProvisionalTexts: [:],
+            context: context,
+            alreadyTranslatedSegmentIDs: [seg2ID]
+        )
+        #expect(immediate2FollowUp.isEmpty)
+        #expect(await provider2.startedCount == 1)
+        #expect(await provider2.cancelledCount == 0)
+
+        await provider2.releaseNext()
+        #expect(await coord2.drain(timeout: .seconds(2)))
+        #expect(await provider2.startedCount == 1)
+        #expect(await provider2.cancelledCount == 0)
+        // Because `drain()` waits until `onEvent(.finalTranslated)` finishes (even with the 35ms sleep inside onEvent),
+        // `.finalTranslated` MUST already be recorded in `collector2.events` the instant `drain()` returns!
+        #expect(await collector2.events.contains(.finalTranslated(segmentID: seg2ID, text: "梯度下降平稳收敛。")))
+
+        // --- Case 2b: Adopted in-flight partial fails -> 1x authoritative fallback on finalWorker succeeds! ---
+        let provider2b = GateControlledStreamingProvider(outcomes: [
+            .failure(DeepSeekTranslationError.requestFailed(statusCode: 503)),
+            .success(chunks: ["兜底", "权威译文。"])
+        ])
+        let collector2b = LiveEventCollector()
+        let coord2b = LiveTranslationCoordinator(
+            provider: provider2b,
+            partialDebounceInterval: .milliseconds(20),
+            partialCooldownInterval: .milliseconds(100),
+            onEvent: { await collector2b.append($0) }
+        )
+        let seg2bID = UUID()
+        _ = await coord2b.observe(
+            segments: [CaptionSegment(id: seg2bID, sequence: 0, sourceText: "Fallback recovers on error.", startedAt: 0, state: .provisional)],
+            stabilizedProvisionalTexts: [seg2bID: "Fallback recovers on error."],
+            context: context
+        )
+        try await waitUntilAsync(timeout: .seconds(2), description: "case 2b partial started") {
+            await provider2b.startedCount == 1
+        }
+        let immediate2b = await coord2b.observe(
+            segments: [CaptionSegment(id: seg2bID, sequence: 0, sourceText: "Fallback recovers on error.", startedAt: 0, endedAt: 1.5, state: .committed)],
+            context: context
+        )
+        #expect(immediate2b == [.finalStarted(segmentID: seg2bID)])
+        await provider2b.releaseNext() // fails adopted partial
+        try await waitUntilAsync(timeout: .seconds(2), description: "case 2b fallback started") {
+            await provider2b.startedCount == 2
+        }
+        await provider2b.releaseNext() // succeeds fallback
+        #expect(await coord2b.drain(timeout: .seconds(2)))
+        #expect(await collector2b.events.contains(.finalTranslated(segmentID: seg2bID, text: "兜底权威译文。")))
+
+        // --- Case 3: Final has new tail words -> authoritative final streams and completes ---
+        let provider3 = ControlledStreamingProvider(
+            responsesBySource: [
+                "Today we study,": ["今天", "我们", "学习，"],
+                "Today we study, gradient descent in detail.": ["今", "天", "我们", "学习，", "深入研究梯度下降。"]
+            ],
+            chunkDelay: .milliseconds(5)
+        )
+        let collector3 = LiveEventCollector()
+        let coord3 = LiveTranslationCoordinator(
+            provider: provider3,
+            partialDebounceInterval: .milliseconds(20),
+            partialCooldownInterval: .milliseconds(100),
+            onEvent: { await collector3.append($0) }
+        )
+        let seg3ID = UUID()
+        _ = await coord3.observe(
+            segments: [CaptionSegment(id: seg3ID, sequence: 0, sourceText: "Today we study, grad", startedAt: 0, state: .provisional)],
+            stabilizedProvisionalTexts: [seg3ID: "Today we study,"],
+            context: context
+        )
+        try await waitUntilAsync(timeout: .seconds(2), description: "case 3 partial completed") {
+            await collector3.draftTexts(for: seg3ID).last == "今天我们学习，"
+        }
+        let immediate3 = await coord3.observe(
+            segments: [CaptionSegment(id: seg3ID, sequence: 0, sourceText: "Today we study, gradient descent in detail.", startedAt: 0, endedAt: 2.5, state: .committed)],
+            context: context
+        )
+        #expect(immediate3 == [.finalStarted(segmentID: seg3ID)])
+        #expect(await coord3.drain(timeout: .seconds(2)))
+        #expect(await provider3.receivedSourceTexts == [
+            "Today we study,",
+            "Today we study, gradient descent in detail."
+        ])
+        #expect(await collector3.events.contains(.finalTranslated(segmentID: seg3ID, text: "今天我们学习，深入研究梯度下降。")))
+    }
+
+    @Test @MainActor func zeroEllipsisAndNonShrinkingSmoothHandoffAcrossRoundsFinalFailureAndTransientRetry() async throws {
+        let context = defaultContextSnapshot()
+
+        // 1. Round 1 (7 chars) -> Round 2 (12 chars, streaming 1 char at a time) -> Final (15 chars, streaming 1 char at a time).
+        //    Verify ZERO empty drafts and MONOTONICALLY NON-SHRINKING draft lengths mid-stream!
+        let r1Source = "Today we study,"
+        let r2Source = "Today we study, stochastic gradient descent and adaptive momentum methods"
+        let finalSource = "Today we study, stochastic gradient descent and adaptive momentum methods in lectures."
+
+        let provider = ControlledStreamingProvider(
+            responsesBySource: [
+                r1Source: ["今天", "我们学习，"],                                       // 2 -> 7 chars
+                r2Source: ["今", "天", "我", "们", "学", "习", "，", "随", "机", "梯", "度", "下", "降"], // 1..13 chars (1..6 MUST be suppressed!)
+                finalSource: ["今", "天", "我", "们", "学", "习", "，", "随", "机", "梯", "度", "下", "降", "算", "法", "。"] // 1..16 chars (1..12 MUST be suppressed!)
+            ],
+            chunkDelay: .milliseconds(5)
+        )
+        let collector = LiveEventCollector()
+        let coordinator = LiveTranslationCoordinator(
+            provider: provider,
+            partialDebounceInterval: .milliseconds(25),
+            partialCooldownInterval: .milliseconds(80),
+            onEvent: { await collector.append($0) }
+        )
+
+        let segID = UUID()
+        _ = await coordinator.observe(
+            segments: [CaptionSegment(id: segID, sequence: 0, sourceText: r1Source, startedAt: 0, state: .provisional)],
+            stabilizedProvisionalTexts: [segID: r1Source],
+            context: context
+        )
+        try await waitUntilAsync(timeout: .seconds(2), description: "round 1 finished") {
+            await collector.draftTexts(for: segID).last == "今天我们学习，"
+        }
+
+        _ = await coordinator.observe(
+            segments: [CaptionSegment(id: segID, sequence: 0, sourceText: r2Source, startedAt: 0, state: .provisional)],
+            stabilizedProvisionalTexts: [segID: r2Source],
+            context: context
+        )
+        try await waitUntilAsync(timeout: .seconds(2), description: "round 2 finished") {
+            await collector.draftTexts(for: segID).last == "今天我们学习，随机梯度下降"
+        }
+
+        let immediateFinal = await coordinator.observe(
+            segments: [CaptionSegment(id: segID, sequence: 0, sourceText: finalSource, startedAt: 0, endedAt: 3.0, state: .committed)],
+            context: context
+        )
+        for evt in immediateFinal {
+            await collector.append(evt)
+        }
+        #expect(await coordinator.drain(timeout: .seconds(2)))
+
+        let allEvents = await collector.events
+        var previousCount = 0
+        var emittedDrafts: [String] = []
+        for event in allEvents {
+            if case let .draftUpdated(id, draft) = event, id == segID {
+                #expect(!draft.text.isEmpty, "Empty draft must NEVER be emitted")
+                #expect(!draft.isAwaitingFirstToken, "Awaiting placeholder must NEVER be emitted")
+                #expect(draft.text.count >= previousCount, "Draft shrunk mid-stream from \(previousCount) to \(draft.text.count): \(draft.text)")
+                previousCount = draft.text.count
+                emittedDrafts.append(draft.text)
+            }
+        }
+        #expect(emittedDrafts.count >= 4)
+        #expect(allEvents.contains(.finalTranslated(segmentID: segID, text: "今天我们学习，随机梯度下降算法。")))
+
+        // 2. Concise Round 2 completion: Round 1 = 8 chars, Round 2 streams 1..6 chars (shorter total) ->
+        //    mid-stream tokens 1..5 MUST be held back, settling cleanly in 1 step to 6 chars ONLY on completion!
+        let conciseProvider = ControlledStreamingProvider(
+            responsesBySource: [
+                r1Source: ["今天我们学习梯度"],                     // 8 chars
+                r2Source: ["我", "们", "学", "梯", "度", "。"]        // 1..6 chars total
+            ],
+            chunkDelay: .milliseconds(5)
+        )
+        let conciseCollector = LiveEventCollector()
+        let conciseCoord = LiveTranslationCoordinator(
+            provider: conciseProvider,
+            partialDebounceInterval: .milliseconds(20),
+            partialCooldownInterval: .milliseconds(60),
+            onEvent: { await conciseCollector.append($0) }
+        )
+        let conciseSegID = UUID()
+        _ = await conciseCoord.observe(
+            segments: [CaptionSegment(id: conciseSegID, sequence: 0, sourceText: r1Source, startedAt: 0, state: .provisional)],
+            stabilizedProvisionalTexts: [conciseSegID: r1Source],
+            context: context
+        )
+        try await waitUntilAsync(timeout: .seconds(2), description: "concise round 1 done") {
+            await conciseCollector.draftTexts(for: conciseSegID).last == "今天我们学习梯度"
+        }
+        _ = await conciseCoord.observe(
+            segments: [CaptionSegment(id: conciseSegID, sequence: 0, sourceText: r2Source, startedAt: 0, state: .provisional)],
+            stabilizedProvisionalTexts: [conciseSegID: r2Source],
+            context: context
+        )
+        try await waitUntilAsync(timeout: .seconds(2), description: "concise round 2 settled cleanly") {
+            await conciseCollector.draftTexts(for: conciseSegID).last == "我们学梯度。"
+        }
+        let conciseDrafts = await conciseCollector.draftTexts(for: conciseSegID)
+        // Must jump directly from 8-char Round 1 to 6-char Round 2 completion, NEVER emitting "我" / "我们" / "我们学"!
+        #expect(conciseDrafts == ["今天我们学习梯度", "我们学梯度。"])
+
+        // 3. Partial failure keeps existing visible draft on screen (never clears or marks finalFailed).
+        let failingR2Provider = GateControlledStreamingProvider(outcomes: [
+            .success(chunks: ["已有可见译文"]),
+            .failure(DeepSeekTranslationError.requestFailed(statusCode: 500))
+        ])
+        let failCollector = LiveEventCollector()
+        let failCoord = LiveTranslationCoordinator(
+            provider: failingR2Provider,
+            partialDebounceInterval: .milliseconds(20),
+            partialCooldownInterval: .milliseconds(50),
+            onEvent: { await failCollector.append($0) }
+        )
+        let failSegID = UUID()
+        _ = await failCoord.observe(
+            segments: [CaptionSegment(id: failSegID, sequence: 0, sourceText: r1Source, startedAt: 0, state: .provisional)],
+            stabilizedProvisionalTexts: [failSegID: r1Source],
+            context: context
+        )
+        try await waitUntilAsync(timeout: .seconds(2), description: "r1 started") {
+            await failingR2Provider.startedCount == 1
+        }
+        await failingR2Provider.releaseNext()
+        try await waitUntilAsync(timeout: .seconds(2), description: "r1 visible") {
+            await failCollector.draftTexts(for: failSegID).last == "已有可见译文"
+        }
+        _ = await failCoord.observe(
+            segments: [CaptionSegment(id: failSegID, sequence: 0, sourceText: r2Source, startedAt: 0, state: .provisional)],
+            stabilizedProvisionalTexts: [failSegID: r2Source],
+            context: context
+        )
+        try await waitUntilAsync(timeout: .seconds(2), description: "r2 started") {
+            await failingR2Provider.startedCount == 2
+        }
+        await failingR2Provider.releaseNext()
+        try await Task.sleep(for: .milliseconds(60))
+        let failEvents = await failCollector.events
+        #expect(!failEvents.contains(.draftCleared(segmentID: failSegID)))
+        #expect(!failEvents.contains(.finalFailed(segmentID: failSegID)))
+
+        // 4. Mid-stream transient network retry in DeepSeekTranslationProvider NEVER emits empty draft or shrinks!
+        let retryTransport = TransientMidStreamRetryTransport(
             firstAttemptChunks: ["今天", "我们"],
-            secondAttemptChunks: ["今天", "我们", "学习", "梯度下降。"],
+            secondAttemptChunks: ["今", "天", "我", "们", "学", "习", "梯度下降。"],
             usage: DeepSeekTokenUsage(
                 promptTokens: 80,
                 cacheHitTokens: 20,
@@ -128,57 +562,44 @@ struct LiveStreamingTranslationTests {
                 totalTokens: 96
             )
         )
-        let provider = DeepSeekTranslationProvider(
+        let retryProvider = DeepSeekTranslationProvider(
             settings: DeepSeekTranslationSettings(
                 endpoint: URL(string: "https://example.invalid/chat/completions")!,
                 transientRetryDelay: .milliseconds(20),
                 streamUIThrottleInterval: .zero
             ),
             apiKeyLoader: { "test-key" },
-            transport: transport
+            transport: retryTransport
         )
-
-        let collector = LiveEventCollector()
-        let coordinator = LiveTranslationCoordinator(
-            provider: provider,
-            onEvent: { event in
-                await collector.append(event)
-            }
+        let retryCollector = LiveEventCollector()
+        let retryCoord = LiveTranslationCoordinator(
+            provider: retryProvider,
+            onEvent: { await retryCollector.append($0) }
         )
-
-        let segID = UUID()
-        let immediate = await coordinator.observe(
-            segments: [CaptionSegment(id: segID, sequence: 0, sourceText: "Today we study gradient descent.", startedAt: 0, endedAt: 1.5, state: .committed)],
-            context: defaultContextSnapshot()
+        let retrySegID = UUID()
+        let immediateRetry = await retryCoord.observe(
+            segments: [CaptionSegment(id: retrySegID, sequence: 0, sourceText: "Today we study gradient descent.", startedAt: 0, endedAt: 1.5, state: .committed)],
+            context: context
         )
-        for event in immediate {
-            await collector.append(event)
+        for evt in immediateRetry {
+            await retryCollector.append(evt)
         }
-
-        #expect(await coordinator.drain(timeout: .seconds(2)))
-
-        let allEvents = await collector.events
-        var sawNonEmptyToken = false
-        var awaitingCount = 0
-        for event in allEvents {
-            if case let .draftUpdated(id, draft) = event, id == segID {
-                if draft.isAwaitingFirstToken || draft.text.isEmpty {
-                    awaitingCount += 1
-                    // Once ANY visible token has arrived, we must NEVER flash back to `…` / empty text!
-                    #expect(!sawNonEmptyToken, "Draft reverted back to empty/ellipsis after visible tokens arrived")
-                } else {
-                    sawNonEmptyToken = true
-                }
+        #expect(await retryCoord.drain(timeout: .seconds(2)))
+        var retryPrevCount = 0
+        for event in await retryCollector.events {
+            if case let .draftUpdated(id, draft) = event, id == retrySegID {
+                #expect(!draft.text.isEmpty)
+                #expect(!draft.isAwaitingFirstToken)
+                #expect(draft.text.count >= retryPrevCount)
+                retryPrevCount = draft.text.count
             }
         }
-        #expect(awaitingCount == 1)
-        #expect(sawNonEmptyToken)
-        #expect(allEvents.contains(.finalTranslated(segmentID: segID, text: "今天我们学习梯度下降。")))
+        #expect(await retryCollector.events.contains(.finalTranslated(segmentID: retrySegID, text: "今天我们学习梯度下降。")))
 
-        // Also verify AppState.applyLiveTranslationEvent directly refuses overwriting non-empty draft with empty draft.
-        let sandbox = try makeSandboxDirectory(name: "zero-revert-appstate")
+        // 5. AppState.applyLiveTranslationEvent strictly ignores empty drafts.
+        let sandbox = try makeSandboxDirectory(name: "zero-ellipsis-appstate")
         defer { try? FileManager.default.removeItem(at: sandbox) }
-        let defaultsSuite = "com.lecturecaption.zerorevert.\(UUID().uuidString)"
+        let defaultsSuite = "com.lecturecaption.zeroellipsis.\(UUID().uuidString)"
         defer { UserDefaults(suiteName: defaultsSuite)?.removePersistentDomain(forName: defaultsSuite) }
 
         let state = AppState(
@@ -187,28 +608,26 @@ struct LiveStreamingTranslationTests {
             listeningPreferences: try #require(UserDefaults(suiteName: defaultsSuite)),
             credentialsStore: LocalCredentialsStore(fileURL: sandbox.appendingPathComponent("LocalCredentials.json"))
         )
-        let segment = CaptionSegment(id: segID, sequence: 0, sourceText: "Today we study gradient descent.", startedAt: 0, endedAt: 1.5, state: .translating)
+        let segment = CaptionSegment(id: retrySegID, sequence: 0, sourceText: "Today we study gradient descent.", startedAt: 0, endedAt: 1.5, state: .translating)
         state.captionSegments = [segment]
 
         state.applyLiveTranslationEvent(.draftUpdated(
-            segmentID: segID,
+            segmentID: retrySegID,
             draft: LiveTranslationDraft(text: "", sourceText: segment.sourceText, isAwaitingFirstToken: true, revision: 1)
         ))
-        #expect(state.liveTranslationDrafts[segID]?.isAwaitingFirstToken == true)
+        #expect(state.liveTranslationDrafts[retrySegID] == nil)
 
         state.applyLiveTranslationEvent(.draftUpdated(
-            segmentID: segID,
+            segmentID: retrySegID,
             draft: LiveTranslationDraft(text: "今天我们", sourceText: segment.sourceText, isAwaitingFirstToken: false, revision: 1)
         ))
-        #expect(state.liveTranslationDrafts[segID]?.text == "今天我们")
+        #expect(state.liveTranslationDrafts[retrySegID]?.text == "今天我们")
 
-        // Attempting to push an empty awaiting draft afterwards MUST be ignored.
         state.applyLiveTranslationEvent(.draftUpdated(
-            segmentID: segID,
+            segmentID: retrySegID,
             draft: LiveTranslationDraft(text: "", sourceText: segment.sourceText, isAwaitingFirstToken: true, revision: 2)
         ))
-        #expect(state.liveTranslationDrafts[segID]?.text == "今天我们")
-        #expect(state.liveTranslationDrafts[segID]?.isAwaitingFirstToken == false)
+        #expect(state.liveTranslationDrafts[retrySegID]?.text == "今天我们")
     }
 
     @Test func dynamicRecentContextIncludesPreviousTranslationAndManualRetryRecovers() async throws {
@@ -242,7 +661,7 @@ struct LiveStreamingTranslationTests {
         #expect(await collector.events.contains(.finalFailed(segmentID: seg2.id)))
 
         // Manual retry succeeds on the second attempt.
-        let retryEvent = await coordinator.enqueueFinalRetry(TranslationRequest(
+        await coordinator.enqueueFinalRetry(TranslationRequest(
             segmentID: seg2.id,
             sourceText: seg2.sourceText,
             recentContext: [],
@@ -252,7 +671,6 @@ struct LiveStreamingTranslationTests {
             sourceLanguage: .english,
             targetLanguage: .simplifiedChinese
         ))
-        #expect(retryEvent != nil)
         #expect(await coordinator.drain(timeout: .seconds(2)))
         #expect(await collector.events.contains(.finalTranslated(segmentID: seg2.id, text: "译：Second sentence.")))
     }
@@ -409,10 +827,9 @@ struct LiveStreamingTranslationTests {
         #expect(records.isEmpty)
     }
 
-    @Test @MainActor func zeroJumpHeightLockPlaceholderAndFloatingModesWorkCleanly() async throws {
+    @Test @MainActor func zeroJumpHeightLockZeroEllipsisAndFloatingModesWorkCleanly() async throws {
         let segID = UUID()
         let provisionalNoDraft = CaptionSegment(id: segID, sequence: 0, sourceText: "Partial", startedAt: 0, state: .provisional)
-        let awaitingDraft = LiveTranslationDraft(text: "", sourceText: "Partial.", isAwaitingFirstToken: true, revision: 1)
         let streamingDraft = LiveTranslationDraft(text: "正在流式生成的译文", sourceText: "Partial.", isAwaitingFirstToken: false, revision: 1)
         let translatingSegment = CaptionSegment(id: segID, sequence: 0, sourceText: "Partial.", startedAt: 0, endedAt: 1, state: .translating)
         let completedSegment = CaptionSegment(id: segID, sequence: 0, sourceText: "Partial.", translatedText: "最终译文。", startedAt: 0, endedAt: 1, state: .completed)
@@ -420,7 +837,7 @@ struct LiveStreamingTranslationTests {
 
         var lock = CaptionHeightLockState()
         #expect(!CaptionHeightLockState.isLocked(segment: provisionalNoDraft, liveDraft: nil))
-        #expect(CaptionHeightLockState.isLocked(segment: translatingSegment, liveDraft: awaitingDraft))
+        #expect(CaptionHeightLockState.isLocked(segment: provisionalNoDraft, liveDraft: streamingDraft))
         #expect(CaptionHeightLockState.isLocked(segment: translatingSegment, liveDraft: streamingDraft))
         #expect(CaptionHeightLockState.isLocked(segment: translatingSegment, liveDraft: nil))
         #expect(!CaptionHeightLockState.isLocked(segment: completedSegment, liveDraft: nil))
@@ -436,18 +853,18 @@ struct LiveStreamingTranslationTests {
         lock.resetIfUnlocked(isLocked: CaptionHeightLockState.isLocked(segment: completedSegment, liveDraft: nil))
         #expect(lock.maxReachedHeight == 0)
 
-        // CaptionPreviewSegmentView placeholder vs live draft state flags on `.translating`.
-        let awaitingRow = CaptionPreviewSegmentView(
+        // Before first token arrives, CaptionPreviewSegmentView shows neither draft nor ellipsis placeholder.
+        let beforeFirstTokenRow = CaptionPreviewSegmentView(
             segment: translatingSegment,
             fontSize: 18,
             sessionStartedAt: .now,
             showsTimestamps: true,
             focusLevel: .focused,
-            liveDraft: awaitingDraft,
+            liveDraft: nil,
             onRetryTranslation: nil
         )
-        #expect(awaitingRow.showsAwaitingPlaceholder)
-        #expect(!awaitingRow.showsLiveDraftText)
+        #expect(!beforeFirstTokenRow.showsLiveDraftText)
+        #expect(!beforeFirstTokenRow.showsTranslationFailure)
 
         let streamingRow = CaptionPreviewSegmentView(
             segment: translatingSegment,
@@ -458,18 +875,24 @@ struct LiveStreamingTranslationTests {
             liveDraft: streamingDraft,
             onRetryTranslation: nil
         )
-        #expect(!streamingRow.showsAwaitingPlaceholder)
         #expect(streamingRow.showsLiveDraftText)
 
-        // FloatingCaptionDisplayMode.translationOnly includes active streaming translation & tracks scroll text.
-        let drafts = [segID: streamingDraft]
-        let visibleInTranslationOnly = FloatingCaptionDisplayMode.translationOnly.visibleSegments(
+        // FloatingCaptionDisplayMode.translationOnly hides segments with no non-empty translation/draft (zero `…`)
+        // and includes segments once non-empty draft or final translation arrives.
+        let hiddenBeforeFirstToken = FloatingCaptionDisplayMode.translationOnly.visibleSegments(
             from: [translatingSegment],
+            liveDrafts: [:]
+        )
+        #expect(hiddenBeforeFirstToken.isEmpty)
+
+        let drafts = [segID: streamingDraft]
+        let visibleWithDraft = FloatingCaptionDisplayMode.translationOnly.visibleSegments(
+            from: [provisionalNoDraft],
             liveDrafts: drafts
         )
-        #expect(visibleInTranslationOnly.map(\.id) == [segID])
+        #expect(visibleWithDraft.map(\.id) == [segID])
         let scrollRequest = FloatingCaptionScrollRequest(
-            segments: [translatingSegment],
+            segments: [provisionalNoDraft],
             liveDrafts: drafts,
             mode: .translationOnly,
             fontSize: 20,
@@ -478,7 +901,7 @@ struct LiveStreamingTranslationTests {
         #expect(scrollRequest?.visibleText == ["正在流式生成的译文"])
     }
 
-    @Test @MainActor func breathingPlaceholderAccessibilityTreeDoesNotRecurseInsideSelectableCaptionRow() async {
+    @Test @MainActor func selectableCaptionRowAccessibilityTreeDoesNotRecurse() async {
         let segID = UUID()
         let translatingSegment = CaptionSegment(
             id: segID,
@@ -488,10 +911,10 @@ struct LiveStreamingTranslationTests {
             endedAt: 1.5,
             state: .translating
         )
-        let awaitingDraft = LiveTranslationDraft(
-            text: "",
+        let draft = LiveTranslationDraft(
+            text: "今天我们学习梯度下降。",
             sourceText: translatingSegment.sourceText,
-            isAwaitingFirstToken: true,
+            isAwaitingFirstToken: false,
             revision: 1
         )
         let row = CaptionPreviewSegmentView(
@@ -500,10 +923,9 @@ struct LiveStreamingTranslationTests {
             sessionStartedAt: .now,
             showsTimestamps: true,
             focusLevel: .focused,
-            liveDraft: awaitingDraft,
+            liveDraft: draft,
             onRetryTranslation: nil
         )
-        #expect(row.showsAwaitingPlaceholder)
 
         let host = NSHostingView(rootView: row)
         let window = NSWindow(
@@ -520,8 +942,6 @@ struct LiveStreamingTranslationTests {
         window.displayIfNeeded()
         await Task.yield()
 
-        // Recursively query AppKit accessibility attributes across the entire hosted row
-        // (regression test for macOS 26/27 SwiftUI AX label recursion inside `.textSelection(.enabled)`).
         var visited = Set<ObjectIdentifier>()
         let labelSel = #selector(NSAccessibilityProtocol.accessibilityLabel)
         let roleSel = #selector(NSAccessibilityProtocol.accessibilityRole)
@@ -533,18 +953,10 @@ struct LiveStreamingTranslationTests {
             let oid = ObjectIdentifier(element)
             guard visited.insert(oid).inserted else { return }
             if let obj = element as? NSObject {
-                if obj.responds(to: labelSel) {
-                    _ = obj.perform(labelSel)
-                }
-                if obj.responds(to: roleSel) {
-                    _ = obj.perform(roleSel)
-                }
-                if obj.responds(to: titleSel) {
-                    _ = obj.perform(titleSel)
-                }
-                if obj.responds(to: valueSel) {
-                    _ = obj.perform(valueSel)
-                }
+                if obj.responds(to: labelSel) { _ = obj.perform(labelSel) }
+                if obj.responds(to: roleSel) { _ = obj.perform(roleSel) }
+                if obj.responds(to: titleSel) { _ = obj.perform(titleSel) }
+                if obj.responds(to: valueSel) { _ = obj.perform(valueSel) }
                 if obj.responds(to: childrenSel),
                    let children = obj.perform(childrenSel)?.takeUnretainedValue() as? [AnyObject] {
                     for child in children {
@@ -557,55 +969,73 @@ struct LiveStreamingTranslationTests {
         #expect(!visited.isEmpty)
     }
 
-    @Test @MainActor func fullE2ESilentWAVCommitDrivenSinglePassSSEAndStopDrain() async throws {
-        let sandbox = try makeSandboxDirectory(name: "e2e-commit-driven-sse")
+    @Test @MainActor func fullE2ESilentWAVCloudSegmentationStabilizedPreTranslationAndSmoothHandoff() async throws {
+        let sandbox = try makeSandboxDirectory(name: "e2e-cloud-seg-pretranslate")
         defer { try? FileManager.default.removeItem(at: sandbox) }
 
         let storageDir = sandbox.appendingPathComponent("Storage", isDirectory: true)
-        let defaultsSuite = "com.lecturecaption.e2e.commit.\(UUID().uuidString)"
+        let defaultsSuite = "com.lecturecaption.e2e.pretrans.\(UUID().uuidString)"
         defer { UserDefaults(suiteName: defaultsSuite)?.removePersistentDomain(forName: defaultsSuite) }
 
-        let audioURL = sandbox.appendingPathComponent("lecture-commit-sse.wav")
+        let audioURL = sandbox.appendingPathComponent("lecture-pretrans.wav")
         try writeSyntheticWAV(
             to: audioURL,
             sampleRate: 16_000,
             segments: [
                 .silence(duration: 0.06),
-                .tone(frequency: 440, amplitude: 0.25, duration: 2.0)
+                .tone(frequency: 440, amplitude: 0.25, duration: 2.2)
             ]
         )
 
         let script = DebugFixtureScript(
-            workspaceID: "commit-sse-ws",
+            workspaceID: "cloud-seg-ws",
             asr: .init(
                 events: [
-                    // Speculative partial with stash period -> 0 LLM calls, stays provisional.
+                    // 1. Pure speculative stash on sentence_id 1 -> 0 LLM calls.
                     .init(
                         afterAudioBytes: 3_200,
                         sentenceID: 1,
-                        text: "Streaming translation",
-                        stashText: " reduces latency.",
+                        text: "",
+                        stashText: "Today we study gradient,",
                         beginTimeMS: 0,
                         sentenceEnd: false
                     ),
-                    // Rule A1 mid-utterance stabilized sentence end + continuation -> commits Sentence 1 immediately!
+                    // 2. Stabilized comma clause (`sentence.text` >= 3w + `,`) + speculative stash -> pre-translates while `.provisional`!
                     .init(
                         afterAudioBytes: 6_400,
                         delayMS: 60,
                         sentenceID: 1,
-                        text: "Streaming translation reduces latency. Zero jump rendering",
-                        stashText: " keeps subtitles steady.",
+                        text: "Today we study,",
+                        stashText: " gradient descent.",
                         beginTimeMS: 0,
                         sentenceEnd: false
                     ),
-                    // Final of sentence_id 1 with slight casing tweak in committed prefix -> commits ONLY Sentence 2!
+                    // 3. Cloud `sentence_end == true` with full text (including two sentences in one `sentence_id`) -> stays 1 segment!
                     .init(
                         afterAudioBytes: 9_600,
-                        delayMS: 120,
+                        delayMS: 220,
                         sentenceID: 1,
-                        text: "Streaming Translation reduces latency. Zero jump rendering keeps subtitles steady.",
+                        text: "Today we study, gradient descent. It converges fast.",
                         beginTimeMS: 0,
-                        endTimeMS: 1_800,
+                        endTimeMS: 1_500,
+                        sentenceEnd: true
+                    ),
+                    // 4. Sentence 2: stabilized partial matches cloud `sentence_end == true` -> promotes with 0 extra API calls!
+                    .init(
+                        afterAudioBytes: 12_800,
+                        delayMS: 280,
+                        sentenceID: 2,
+                        text: "Zero ellipsis keeps captions steady.",
+                        beginTimeMS: 1_600,
+                        sentenceEnd: false
+                    ),
+                    .init(
+                        afterAudioBytes: 16_000,
+                        delayMS: 450,
+                        sentenceID: 2,
+                        text: "Zero ellipsis keeps captions steady.",
+                        beginTimeMS: 1_600,
+                        endTimeMS: 2_400,
                         sentenceEnd: true
                     )
                 ]
@@ -614,35 +1044,48 @@ struct LiveStreamingTranslationTests {
                 enabled: true,
                 rules: [
                     .init(
-                        matchContains: "Streaming translation reduces latency.",
-                        translatedText: "流式翻译降低了阅读延迟。",
-                        streamChunks: ["流式翻译", "降低了", "阅读延迟。"],
-                        chunkDelayMS: 20,
-                        usage: DeepSeekTokenUsage(
-                            promptTokens: 50,
-                            cacheHitTokens: 10,
-                            cacheMissTokens: 40,
-                            completionTokens: 12,
-                            totalTokens: 62
-                        )
-                    ),
-                    .init(
-                        matchContains: "Zero jump rendering keeps subtitles steady.",
-                        translatedText: "防跳动渲染让字幕保持稳定。",
-                        streamChunks: ["防跳动渲染", "让字幕", "保持稳定。"],
-                        chunkDelayMS: 20,
+                        matchContains: "Today we study, gradient descent. It converges fast.",
+                        translatedText: "今天我们学习梯度下降，它收敛得很快。",
+                        streamChunks: ["今", "天", "我们", "学习", "梯度下降，", "它收敛得很快。"],
+                        chunkDelayMS: 15,
                         usage: DeepSeekTokenUsage(
                             promptTokens: 60,
                             cacheHitTokens: 20,
                             cacheMissTokens: 40,
-                            completionTokens: 14,
-                            totalTokens: 74
+                            completionTokens: 16,
+                            totalTokens: 76
+                        )
+                    ),
+                    .init(
+                        matchContains: "Today we study,",
+                        translatedText: "今天我们学习，",
+                        streamChunks: ["今天", "我们", "学习，"],
+                        chunkDelayMS: 10,
+                        usage: DeepSeekTokenUsage(
+                            promptTokens: 40,
+                            cacheHitTokens: 10,
+                            cacheMissTokens: 30,
+                            completionTokens: 8,
+                            totalTokens: 48
+                        )
+                    ),
+                    .init(
+                        matchContains: "Zero ellipsis keeps captions steady.",
+                        translatedText: "无省略号让字幕保持稳定。",
+                        streamChunks: ["无省略号", "让字幕", "保持稳定。"],
+                        chunkDelayMS: 10,
+                        usage: DeepSeekTokenUsage(
+                            promptTokens: 50,
+                            cacheHitTokens: 15,
+                            cacheMissTokens: 35,
+                            completionTokens: 12,
+                            totalTokens: 62
                         )
                     )
                 ]
             )
         )
-        let scriptURL = sandbox.appendingPathComponent("commit-sse-script.json")
+        let scriptURL = sandbox.appendingPathComponent("cloud-seg-script.json")
         try writeFixtureScript(script, to: scriptURL)
 
         let env = [
@@ -655,38 +1098,42 @@ struct LiveStreamingTranslationTests {
 
         try await DebugFixtureHarness.withEnvironment(env) {
             let appState = AppState(
-                punctuatedCommitInterval: .milliseconds(320),
+                partialDebounceInterval: .milliseconds(35),
+                partialCooldownInterval: .milliseconds(150),
                 stopASRDrainTimeout: .seconds(2),
                 stopTranslationDrainTimeout: .seconds(2)
             )
             await appState.startSession()
             #expect(appState.captureError == nil)
 
-            var observedStreamingCommittedDraft = false
-            try await waitUntilMainActor(timeout: .seconds(5), description: "both committed sentences streamed and completed") {
+            var observedProvisionalPreTranslationDraft = false
+            var observedNonEmptyDraftCountByID: [UUID: Int] = [:]
+
+            try await waitUntilMainActor(timeout: .seconds(5), description: "both cloud sentences completed") {
                 for seg in appState.captionSegments {
-                    // Provisional segments must NEVER have any live translation draft!
-                    if seg.state == .provisional {
-                        #expect(appState.liveTranslationDrafts[seg.id] == nil)
-                    }
-                    if seg.state == .translating,
-                       let draft = appState.liveTranslationDrafts[seg.id],
-                       !draft.text.isEmpty {
-                        observedStreamingCommittedDraft = true
+                    if let draft = appState.liveTranslationDrafts[seg.id] {
+                        #expect(!draft.text.isEmpty, "Empty draft must never appear in AppState")
+                        let prev = observedNonEmptyDraftCountByID[seg.id] ?? 0
+                        #expect(draft.text.count >= prev, "Draft shrunk mid-stream in AppState")
+                        observedNonEmptyDraftCountByID[seg.id] = draft.text.count
+                        if seg.state == .provisional {
+                            observedProvisionalPreTranslationDraft = true
+                        }
                     }
                 }
                 return appState.captionSegments.count == 2
                     && appState.captionSegments.allSatisfy { $0.state == .completed }
             }
 
-            #expect(observedStreamingCommittedDraft)
+            #expect(observedProvisionalPreTranslationDraft)
+            // Strict 1:1 cloud segmentation: sentence 1 was NEVER split even though it had two periods!
             #expect(appState.captionSegments.map(\.sourceText) == [
-                "Streaming translation reduces latency.",
-                "Zero jump rendering keeps subtitles steady."
+                "Today we study, gradient descent. It converges fast.",
+                "Zero ellipsis keeps captions steady."
             ])
             #expect(appState.captionSegments.map(\.translatedText) == [
-                "流式翻译降低了阅读延迟。",
-                "防跳动渲染让字幕保持稳定。"
+                "今天我们学习梯度下降，它收敛得很快。",
+                "无省略号让字幕保持稳定。"
             ])
             #expect(appState.liveTranslationDrafts.isEmpty)
 
@@ -694,19 +1141,19 @@ struct LiveStreamingTranslationTests {
             #expect(appState.phase == .completed)
             #expect(appState.liveTranslationDrafts.isEmpty)
 
-            // Verify Sessions.sqlite contains ONLY authoritative completed finals.
+            // Verify Sessions.sqlite contains ONLY the 2 authoritative completed finals.
             let sessionsURL = storageDir.appendingPathComponent("Sessions.sqlite")
             #expect(FileManager.default.fileExists(atPath: sessionsURL.path))
             let store = LocalSessionHistoryStore(fileURL: sessionsURL)
             let saved = try #require(store.load().first)
             #expect(saved.segments.count == 2)
             #expect(saved.segments.map(\.translatedText) == [
-                "流式翻译降低了阅读延迟。",
-                "防跳动渲染让字幕保持稳定。"
+                "今天我们学习梯度下降，它收敛得很快。",
+                "无省略号让字幕保持稳定。"
             ])
             #expect(saved.segments.allSatisfy { $0.state == .completed })
 
-            // Strictly 2 translation usage records (1 per sentence, 0 provisional waste!).
+            // Exact 3 translation usage records: seg1 partial + seg1 final + seg2 partial promoted (0 duplicate on seg2!).
             await appState.apiUsageStore.flush()
             let usageURL = storageDir.appendingPathComponent("APIUsage.json")
             let persistedUsage = try await APIUsageStore(fileURL: usageURL).snapshot()
@@ -714,7 +1161,7 @@ struct LiveStreamingTranslationTests {
                 if case .translation = $0.metrics { return true }
                 return false
             }
-            #expect(translationRecords.count == 2)
+            #expect(translationRecords.count == 3)
         }
     }
 }
@@ -894,16 +1341,31 @@ private actor GateControlledStreamingProvider: TranslationProvider {
 
     private var outcomes: [Outcome]
     private(set) var startedCount = 0
-    private var waiters: [CheckedContinuation<Void, Error>] = []
+    private(set) var cancelledCount = 0
+    private(set) var receivedSourceTexts: [String] = []
+    private(set) var startInstants: [ContinuousClock.Instant] = []
+    private var waiters: [UUID: CheckedContinuation<Void, Error>] = [:]
+    private var waiterOrder: [UUID] = []
 
     init(outcomes: [Outcome]) {
         self.outcomes = outcomes
     }
 
     func releaseNext() {
-        guard !waiters.isEmpty else { return }
-        let continuation = waiters.removeFirst()
-        continuation.resume()
+        while !waiterOrder.isEmpty {
+            let id = waiterOrder.removeFirst()
+            if let continuation = waiters.removeValue(forKey: id) {
+                continuation.resume()
+                return
+            }
+        }
+    }
+
+    private func cancelWaiter(id: UUID) {
+        if let continuation = waiters.removeValue(forKey: id) {
+            cancelledCount += 1
+            continuation.resume(throwing: CancellationError())
+        }
     }
 
     func translate(_ request: TranslationRequest) async throws -> TranslationResult {
@@ -915,9 +1377,22 @@ private actor GateControlledStreamingProvider: TranslationProvider {
         onPartialText: @escaping @Sendable (String) async -> Void
     ) async throws -> TranslationResult {
         startedCount += 1
+        receivedSourceTexts.append(request.sourceText)
+        startInstants.append(ContinuousClock.now)
         let outcome = outcomes.isEmpty ? Outcome.success(chunks: ["默认"]) : outcomes.removeFirst()
-        try await withCheckedThrowingContinuation { continuation in
-            waiters.append(continuation)
+        let waiterID = UUID()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                if Task.isCancelled {
+                    cancelledCount += 1
+                    continuation.resume(throwing: CancellationError())
+                } else {
+                    waiters[waiterID] = continuation
+                    waiterOrder.append(waiterID)
+                }
+            }
+        } onCancel: {
+            Task { await self.cancelWaiter(id: waiterID) }
         }
         try Task.checkCancellation()
         switch outcome {

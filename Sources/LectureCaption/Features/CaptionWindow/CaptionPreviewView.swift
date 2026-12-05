@@ -256,7 +256,7 @@ struct CaptionHeightLockState: Equatable, Sendable {
         }
         switch segment.state {
         case .provisional:
-            return liveDraft != nil
+            return liveDraft?.text.isEmpty == false
         case .translating:
             return true
         case .committed, .completed, .translationFailed:
@@ -278,35 +278,6 @@ struct CaptionHeightLockState: Equatable, Sendable {
         if !isLocked {
             maxReachedHeight = 0
         }
-    }
-}
-
-struct BreathingTranslationPlaceholder: View {
-    let fontSize: CGFloat
-    let alignment: Alignment
-    let color: Color
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var isDimmed = false
-
-    private var lineHeight: CGFloat {
-        ceil(fontSize * 1.4)
-    }
-
-    var body: some View {
-        Text("…")
-            .font(.system(size: fontSize, weight: .medium))
-            .foregroundStyle(color)
-            .opacity(reduceMotion ? 0.55 : (isDimmed ? 0.28 : 0.82))
-            .frame(maxWidth: .infinity, minHeight: lineHeight, maxHeight: lineHeight, alignment: alignment)
-            .textSelection(.disabled)
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel("正在翻译")
-            .onAppear {
-                guard !reduceMotion else { return }
-                withAnimation(.easeInOut(duration: 0.7).repeatForever(autoreverses: true)) {
-                    isDimmed = true
-                }
-            }
     }
 }
 
@@ -345,14 +316,6 @@ struct CaptionPreviewSegmentView: View {
 
     private var isHeightLocked: Bool {
         CaptionHeightLockState.isLocked(segment: segment, liveDraft: liveDraft)
-    }
-
-    var showsAwaitingPlaceholder: Bool {
-        guard segment.translatedText == nil else { return false }
-        if let liveDraft, !liveDraft.text.isEmpty {
-            return false
-        }
-        return liveDraft?.isAwaitingFirstToken == true || segment.state == .translating
     }
 
     var showsLiveDraftText: Bool {
@@ -426,12 +389,6 @@ struct CaptionPreviewSegmentView: View {
                     .font(.system(size: translationFontSize, weight: .medium))
                     .foregroundStyle(.secondary.opacity(segment.state == .provisional ? 0.82 : 0.92))
                     .textSelection(.enabled)
-            } else if showsAwaitingPlaceholder {
-                BreathingTranslationPlaceholder(
-                    fontSize: translationFontSize,
-                    alignment: .center,
-                    color: .secondary
-                )
             } else if showsTranslationFailure {
                 HStack(spacing: 8) {
                     Label("翻译失败", systemImage: "exclamationmark.triangle")
