@@ -19,13 +19,14 @@ struct SessionTimeline: Sendable {
         guard let providerTaskOffset else { return nil }
 
         switch event {
-        case let .partial(providerSentenceID, text, startedAt):
+        case let .partial(providerSentenceID, text, startedAt, stablePrefixText):
             let sessionStartedAt = providerTaskOffset + startedAt
             latestMappedTime = max(latestMappedTime, sessionStartedAt)
             return .partial(
                 providerSentenceID: providerSentenceID,
                 text: text,
-                startedAt: sessionStartedAt
+                startedAt: sessionStartedAt,
+                stablePrefixText: stablePrefixText
             )
         case let .final(providerSentenceID, text, startedAt, endedAt):
             let sessionStartedAt = providerTaskOffset + startedAt

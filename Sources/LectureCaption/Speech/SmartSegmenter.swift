@@ -67,6 +67,22 @@ enum SmartSegmenter {
                 || hardLengthRatio >= 1.0
         }
 
+        /// Substantial sentence check for stabilized sentence-end auto-commit (Rule A1 / A2):
+        /// requires `? ! ？ ！`, `>= 3` Latin words, `>= 5` CJK chars, or proportional mixed >= 1.0.
+        var isSubstantialSentenceForAutoCommit: Bool {
+            guard totalVisibleChars > 0 else { return false }
+            if containsQuestionOrExclamation {
+                return true
+            }
+            if latinWordCount >= 3 || cjkCharCount >= 5 {
+                return true
+            }
+            if latinWordCount > 0 && cjkCharCount > 0 {
+                return (Double(latinWordCount) / 3.0 + Double(cjkCharCount) / 5.0) >= 1.0
+            }
+            return false
+        }
+
         /// Micro-short intro: < 4 Latin words and < 8 CJK chars (proportional < 1.0),
         /// with no terminal sentence punctuation (. ? ! 。 ？ ！) and no question/exclamation marks.
         var isMicroShortIntro: Bool {
@@ -255,6 +271,78 @@ enum SmartSegmenter {
             && !openingPunctuation.contains(lastA)
             && !lastA.isWhitespace
         return needsSpace ? "\(a) \(b)" : "\(a)\(b)"
+    }
+
+    /// Rule A1: Scans the stabilized unconsumed prefix (`stableText`) for a completed true sentence
+    /// boundary followed by real continuation text (`>= 1` visible word/CJK char in `stableText`, or
+    /// `>= 2` Latin words / `>= 3` CJK chars in `fullUnconsumedText` after the stabilized boundary).
+    static func findCompletedSentenceSplit(
+        in stableText: String,
+        fullUnconsumedText: String,
+        introPrefix: String? = nil
+    ) -> SplitResult? {
+        let trimmedStable = stableText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedStable.isEmpty else { return nil }
+        let trimmedFull = fullUnconsumedText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let stableChars = Array(trimmedStable)
+        let fullChars = Array(trimmedFull)
+        let fullHasStablePrefix = trimmedFull.hasPrefix(trimmedStable)
+
+        for index in stableChars.indices {
+            let isTrueEnd: Bool
+            if fullHasStablePrefix, index < fullChars.count {
+                isTrueEnd = isTrueSentenceEnd(in: fullChars, at: index)
+            } else {
+                isTrueEnd = isTrueSentenceEnd(in: stableChars, at: index)
+            }
+            guard isTrueEnd else { continue }
+
+            let offset = advancePastTrailingClosers(in: stableChars, after: index)
+            // If a closing quote/bracket immediately follows in speculative stash, wait for it to stabilize.
+            if fullHasStablePrefix,
+               offset == stableChars.count,
+               offset < fullChars.count,
+               trailingClosers.contains(fullChars[offset]) {
+                continue
+            }
+
+            let leading = String(stableChars[..<offset]).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !leading.isEmpty else { continue }
+
+            let fullLeading = joinSegmentsSmoothly(introPrefix ?? "", leading)
+            guard analyzeText(fullLeading).isSubstantialSentenceForAutoCommit else {
+                continue
+            }
+
+            let stableRemainder = String(stableChars[offset...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let stableTailMetrics = analyzeText(stableRemainder)
+            if stableTailMetrics.latinWordCount >= 1 || stableTailMetrics.cjkCharCount >= 1 {
+                return SplitResult(
+                    leadingText: leading,
+                    remainderText: stableRemainder,
+                    splitCharacterOffset: offset
+                )
+            }
+
+            if fullHasStablePrefix, offset < fullChars.count {
+                let fullRemainder = String(fullChars[offset...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                let fullTailMetrics = analyzeText(fullRemainder)
+                let hasSpeculativeContinuation = fullTailMetrics.latinWordCount >= 2
+                    || fullTailMetrics.cjkCharCount >= 3
+                    || (fullTailMetrics.latinWordCount > 0
+                        && fullTailMetrics.cjkCharCount > 0
+                        && (Double(fullTailMetrics.latinWordCount) / 2.0 + Double(fullTailMetrics.cjkCharCount) / 3.0) >= 1.0)
+                if hasSpeculativeContinuation {
+                    return SplitResult(
+                        leadingText: leading,
+                        remainderText: stableRemainder,
+                        splitCharacterOffset: offset
+                    )
+                }
+            }
+        }
+
+        return nil
     }
 
     /// Finds a natural split point for a text segment that has exceeded soft or hard limits.

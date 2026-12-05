@@ -64,7 +64,7 @@ struct SpeechConfiguration: Sendable {
 
 enum TranscriptEvent: Sendable, Equatable {
     case ready
-    case partial(providerSentenceID: String, text: String, startedAt: TimeInterval)
+    case partial(providerSentenceID: String, text: String, startedAt: TimeInterval, stablePrefixText: String? = nil)
     case final(providerSentenceID: String, text: String, startedAt: TimeInterval, endedAt: TimeInterval)
     case finished
     case failed(code: String, message: String)

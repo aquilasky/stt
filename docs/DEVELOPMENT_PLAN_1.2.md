@@ -1,6 +1,6 @@
 # LectureCaption 1.2.0 开发计划
 
-> 文档状态：Completed（PR [#103](https://github.com/aquilasky/stt/pull/103)，Closes [#91](https://github.com/aquilasky/stt/issues/91)）
+> 文档状态：Completed（PR [#103](https://github.com/aquilasky/stt/pull/103)，Closes [#91](https://github.com/aquilasky/stt/issues/91)；随后在 `1.3.3` / [#108](https://github.com/aquilasky/stt/issues/108) 演进为方案 B：定稿驱动单次 SSE 流式翻译 + 稳定句末自动切段，移除 `.provisional` 220ms 预译以消除重复 Token 消耗与回退 `…` 闪烁，详见 [DEVELOPMENT_PLAN_FIX_AND_EVOLUTION.md](DEVELOPMENT_PLAN_FIX_AND_EVOLUTION.md) §5.4）
 > 最后更新：2026-12-05
 > 基线版本：1.1.13
 > 目标版本：1.2.0

@@ -525,7 +525,7 @@ private final class FlippedCaptionDocumentView: NSView {
 
     let mapped = timeline.map(.partial(providerSentenceID: "new", text: "New", startedAt: 0))
 
-    guard case let .partial(_, _, startedAt) = mapped else {
+    guard case let .partial(_, _, startedAt, _) = mapped else {
         Issue.record("Expected a mapped partial event")
         return
     }
@@ -1417,7 +1417,7 @@ private final class FlippedCaptionDocumentView: NSView {
         endedAt: 1
     ))
 
-    guard case let .partial(_, _, partialStartedAt)? = partial else {
+    guard case let .partial(_, _, partialStartedAt, _)? = partial else {
         Issue.record("Expected a partial transcript event.")
         return
     }

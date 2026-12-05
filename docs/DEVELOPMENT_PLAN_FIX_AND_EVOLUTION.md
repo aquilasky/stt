@@ -1,9 +1,9 @@
-# LectureCaption 缺陷修复与架构演进开发计划（1.1.9 ～ 1.3.2）
+# LectureCaption 缺陷修复与架构演进开发计划（1.1.9 ～ 1.3.3）
 
-> 文档状态：Completed（全部计划项已合并：`#87`、`#95`、`#100`、`#97`、`#99`、`#101`、`#98`、`#102`、`#103`、`#106`、`#104`、`#105`）
+> 文档状态：In Progress（`1.1.9` ～ `1.3.2` 已合并；`1.3.3` / [#108](https://github.com/aquilasky/stt/issues/108) 开发验证中）
 > 制定日期：2026-12-05
-> 完成基线：`1.3.2`（`#96` 自动化 E2E 基建 + `1.1.9` ～ `1.1.13` 缺陷清零 + `1.2.0` 实时流式翻译 + `1.3.0` ～ `1.3.2` 架构演进全部落地）
-> 覆盖范围：`1.1.9` ～ `1.1.13`（缺陷清零）→ `1.2.0`（低延迟流式翻译）→ `1.3.0` ～ `1.3.2`（高可用与存储演进）
+> 完成基线：`1.3.2`（`#96` 自动化 E2E 基建 + `1.1.9` ～ `1.1.13` 缺陷清零 + `1.2.0` 实时流式翻译 + `1.3.0` ～ `1.3.2` 架构演进全部落地；`1.3.3` 升级为方案 B 定稿驱动单次 SSE 流式翻译）
+> 覆盖范围：`1.1.9` ～ `1.1.13`（缺陷清零）→ `1.2.0`（低延迟流式翻译）→ `1.3.0` ～ `1.3.3`（高可用、存储演进与方案 B 翻译体验/成本优化）
 > 目标平台：macOS 14+ / Apple Silicon（`arm64`）
 
 ## 1. 背景与权威衔接关系
@@ -41,6 +41,7 @@
 | 7 | `1.3.0` | 阶段三：架构演进 | [#92](https://github.com/aquilasky/stt/issues/92)（PR [#106](https://github.com/aquilasky/stt/pull/106) 已合并） | `feature/92-ringbuffer-reconnect-replay` | 后台音频协调器下沉、弱网死链探测与动态攒批、采样环形缓冲重连补发及去重 |
 | 8 | `1.3.1` | 阶段三：架构演进 | [#93](https://github.com/aquilasky/stt/issues/93)（PR [#104](https://github.com/aquilasky/stt/pull/104) 已合并） | `feature/93-adaptive-smart-segmenter` | 课堂超长从句软/硬上限自然边界切分与 1.5s 微短引子合并 |
 | 9 | `1.3.2` | 阶段三：架构演进 | [#94](https://github.com/aquilasky/stt/issues/94)（PR [#105](https://github.com/aquilasky/stt/pull/105) 已合并） | `feature/94-sqlite-fts-and-proofreading` | 原生 SQLite WAL 增量落盘、FTS5 跨课堂全文检索、单句校对编辑与 Markdown 导出 |
+| 10 | `1.3.3` | 阶段三：架构演进 | [#108](https://github.com/aquilasky/stt/issues/108) | `feature/108-commit-driven-streaming-translation` | 方案 B：区分 Qwen 3.1 `sentence.text`/`stash`、稳定句末自动切段与 320 ms 短停顿定稿、纯定稿驱动单次 SSE 流式翻译（零 `.provisional` 请求、零回退 `…`） |
 
 > **暂缓与独立评估项（不混入上述序列）**：
 > - [#82](https://github.com/aquilasky/stt/issues/82)（右上角按钮初始浅色外观问题）：低优先级 UI 外观项，待复现确认后独立处理。
@@ -168,7 +169,7 @@
 
 ---
 
-## 5. 阶段三：借鉴 `linguine-live-translate` 的架构演进（`1.3.0` ～ `1.3.2`）
+## 5. 阶段三：借鉴 `linguine-live-translate` 的架构演进（`1.3.0` ～ `1.3.3`）
 
 `1.2.0` 正式发布并稳定运行后，按单 Feature 顺序推进以下三项核心演进：
 
@@ -184,6 +185,24 @@
     - 重连 `task-started` 后从 `committedUpToSample - 300ms` 处按 **~4x 实时速率（间隔 15～35 ms）平滑节流补发**未确认音频，追平至 `<= 400ms` 切回实时推流。
   - **重放边界后缀-前缀去重（`TranscriptDeduplicator`）**：对补发后首 1～2 句识别文本与最近 2 句已提交末尾做归一化词/CJK 字级后缀-前缀编辑距离对齐（相似度 `>= 0.85` 裁除重复前缀，整句重复则跳过）。
 - **预计工期**：3～4 个开发日。
+
+### 5.4 Feature `1.3.3`：定稿驱动单次 SSE 流式翻译与稳定句末自动切段（方案 B，[#108](https://github.com/aquilasky/stt/issues/108)）
+
+- **问题根因（基于 `1.2.0` 实测反馈与历史方案 B 教训）**：
+  1. `1.2.0` 的 `220ms` `.provisional` 草稿预译在讲者持续吐词或换气时会反复掐断旧流并重发完整 Prompt，导致单句重复消耗 6～7 倍 Token，且每轮重译重置为 `isAwaitingFirstToken: true`（`…`）造成已读译文反复消失重刷。
+  2. 历史方案 B（`4480ad6` / `bd4b92c`）使用脆弱的 `hasPrefix` 切前缀、单 `sentence_id` 仅允许切一次，且未区分 Qwen Audio 3.1 的稳定前缀 `sentence.text` 与预测尾巴 `stash`，导致标点/大小写微调即重复上屏或按 `stash` 临时句号误切。
+- **核心机制**：
+  - **分离 Qwen 3.1 稳定前缀与预测尾巴**：`TranscriptEvent.partial` 增加默认兼容参数 `stablePrefixText: String? = nil`；`AliyunRealtimeProtocol` 在存在非空 `stash` 时将 `sentence.text` 作为 `stablePrefixText`、将 `sentence_end == true` 附带的下一句 `stash` 标记为 `stablePrefixText: ""`，UI `.provisional` 继续零延迟展示完整 `sentence.text + stash`，`SpeechSessionCoordinator` 在重放去重裁切后同步收敛 `stablePrefixText`。
+  - **稳定句末自动切段（规则 A1）与 `320ms` 句末短停顿自动定稿（规则 A2）**：
+    - `ActiveUtterance` 追踪 `rawStableUtterance` 并复用单趟 `O(k²)` `SmartSegmenter.remapConsumedPrefixIndex`，支持同一 `sentence_id` 无限次切句并容忍已消费前缀的标点/大小写修订，彻底杜绝重复。
+    - 规则 A1：在 `stableUnconsumed` 区间内扫描真句末标点（排除 `Prof.`、`Dr.`、`Fig.`、`et al.`、`e.g.`、`3.14` 与跨 `sentence.text`/`stash` 的小数点），前半句达实质句长（含 `? ! ？ ！` 或 `>= 3` 西文词 / `>= 5` CJK 字）且后续已有真实续词（稳定区 `>= 1` 词/字，或总未消费区 `>= 2` 西文词 / `>= 3` CJK 字）时，立即原地定稿前半句。
+    - 规则 A2：当活跃句零未决 `stash`（`stableUnconsumed == unconsumedRaw`）、以真句末标点结尾且达实质句长时，经 `AppState` 维护的 `320ms` 稳定停顿计时器自动定稿（快于服务端 `1300ms` `maxSentenceSilence`），通过 `O(1)` `saveUpdatedSegment` 增量落盘并送入翻译；后续相同或微调 `.final` 经前缀重映射自动去重。
+    - 规则 B：既有 `10s`/`28w`/`45c` 软上限与 `18s`/`52w`/`76c` 硬上限切分优先在 `stableUnconsumed` 内落刀，避免提前定稿预测尾巴。
+  - **纯定稿驱动单次 SSE 流式翻译**：
+    - `LiveTranslationCoordinator` 完全移除 `.provisional` 防抖与预译流（`.provisional` 阶段严格 **0 次** LLM 请求）。
+    - 每条 `.committed` 段立即进入 `.translating` 并发起 **1 次**权威 `provider.streamTranslate` SSE 流（`100ms` UI 节流、6 句动态上下文、最多 1 次瞬时退避重试）。
+    - 严禁将已有非空草稿覆盖回 `""` / `…`：`isAwaitingFirstToken: true` 仅在首次等待首包且 `existingText.isEmpty` 时发射一次，随后译文单向平滑生长至 `.completed`。
+- **预计工期**：1.5～2 个开发日。
 
 ### 5.2 Feature `1.3.1`：面向课堂长难句与微短引子的自适应断句优化（[#93](https://github.com/aquilasky/stt/issues/93)）
 
@@ -201,6 +220,24 @@
   - 支持跨课堂课程名、主题、原文、译文全文 + 安全转义子串检索，点击直达对应段落。
   - 支持对已定稿字幕段双击校对原文/译文，标记 `userEdited = true` 与递增 `revision`，保护手改内容不被任何晚到异步结果覆盖；同时补齐双语 Markdown 导出。
 - **预计工期**：3～4 个开发日。
+
+### 5.4 Feature `1.3.3`：定稿驱动单次 SSE 流式翻译与稳定句末自动切段（方案 B，[#108](https://github.com/aquilasky/stt/issues/108)）
+
+- **问题根因（基于 `1.2.0` 实测反馈与历史方案 B 教训）**：
+  1. `1.2.0` 的 `220ms` `.provisional` 草稿预译在讲者持续吐词或换气时会反复掐断旧流并重发完整 Prompt，导致单句重复消耗 6～7 倍 Token，且每轮重译重置为 `isAwaitingFirstToken: true`（`…`）造成已读译文反复消失重刷。
+  2. 历史方案 B（`4480ad6` / `bd4b92c`）使用脆弱的 `hasPrefix` 切前缀、单 `sentence_id` 仅允许切一次，且未区分 Qwen Audio 3.1 的稳定前缀 `sentence.text` 与预测尾巴 `stash`，导致标点/大小写微调即重复上屏或按 `stash` 临时句号误切。
+- **核心机制**：
+  - **分离 Qwen 3.1 稳定前缀与预测尾巴**：`TranscriptEvent.partial` 增加默认兼容参数 `stablePrefixText: String? = nil`；`AliyunRealtimeProtocol` 在存在非空 `stash` 时将 `sentence.text` 作为 `stablePrefixText`、将 `sentence_end == true` 附带的下一句 `stash` 标记为 `stablePrefixText: ""`，UI `.provisional` 继续零延迟展示完整 `sentence.text + stash`，`SpeechSessionCoordinator` 在重放去重裁切后同步收敛 `stablePrefixText`。
+  - **稳定句末自动切段（规则 A1）与 `320ms` 句末短停顿自动定稿（规则 A2）**：
+    - `ActiveUtterance` 追踪 `rawStableUtterance` 并复用单趟 `O(k²)` `SmartSegmenter.remapConsumedPrefixIndex`，支持同一 `sentence_id` 无限次切句并容忍已消费前缀的标点/大小写修订，彻底杜绝重复。
+    - 规则 A1：在 `stableUnconsumed` 区间内扫描真句末标点（排除 `Prof.`、`Dr.`、`Fig.`、`et al.`、`e.g.`、`3.14` 与跨 `sentence.text`/`stash` 的小数点），前半句达实质句长（含 `? ! ？ ！` 或 `>= 3` 西文词 / `>= 5` CJK 字）且后续已有真实续词（稳定区 `>= 1` 词/字，或总未消费区 `>= 2` 西文词 / `>= 3` CJK 字）时，立即原地定稿前半句。
+    - 规则 A2：当活跃句零未决 `stash`（`stableUnconsumed == unconsumedRaw`）、以真句末标点结尾且达实质句长时，经 `AppState` 维护的 `320ms` 稳定停顿计时器自动定稿（快于服务端 `1300ms` `maxSentenceSilence`），通过 `O(1)` `saveUpdatedSegment` 增量落盘并送入翻译；后续相同或微调 `.final` 经前缀重映射自动去重。
+    - 规则 B：既有 `10s`/`28w`/`45c` 软上限与 `18s`/`52w`/`76c` 硬上限切分优先在 `stableUnconsumed` 内落刀，避免提前定稿预测尾巴。
+  - **纯定稿驱动单次 SSE 流式翻译**：
+    - `LiveTranslationCoordinator` 完全移除 `.provisional` 防抖与预译流（`.provisional` 阶段严格 **0 次** LLM 请求）。
+    - 每条 `.committed` 段立即进入 `.translating` 并发起 **1 次**权威 `provider.streamTranslate` SSE 流（`100ms` UI 节流、6 句动态上下文、最多 1 次瞬时退避重试）。
+    - 严禁将已有非空草稿覆盖回 `""` / `…`：`isAwaitingFirstToken: true` 仅在首次等待首包且 `existingText.isEmpty` 时发射一次，随后译文单向平滑生长至 `.completed`。
+- **预计工期**：1.5～2 个开发日。
 
 ---
 

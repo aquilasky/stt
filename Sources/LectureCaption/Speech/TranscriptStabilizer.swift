@@ -4,6 +4,7 @@ struct TranscriptStabilizer: Sendable {
     private struct ActiveUtterance: Sendable {
         var segmentIndex: Int?
         var rawUtterance: String
+        var rawStableUtterance: String
         var consumedPrefixEnd: String.Index
         var activeStartedAt: TimeInterval
         var introPrefix: String?
@@ -11,11 +12,13 @@ struct TranscriptStabilizer: Sendable {
         init(
             segmentIndex: Int?,
             rawUtterance: String,
+            rawStableUtterance: String,
             startedAt: TimeInterval,
             introPrefix: String? = nil
         ) {
             self.segmentIndex = segmentIndex
             self.rawUtterance = rawUtterance
+            self.rawStableUtterance = rawStableUtterance
             self.consumedPrefixEnd = rawUtterance.startIndex
             self.activeStartedAt = startedAt
             self.introPrefix = introPrefix
@@ -38,6 +41,29 @@ struct TranscriptStabilizer: Sendable {
 
     var hasPendingMicroIntro: Bool {
         pendingMicroIntro != nil
+    }
+
+    /// True when at least one active provisional utterance has zero speculative `stash`,
+    /// ends with a true sentence boundary, and is substantial enough for `320ms` pause auto-commit.
+    var hasPendingPunctuatedCommit: Bool {
+        pendingPunctuatedCommitSignature != nil
+    }
+
+    /// Stable fingerprint of utterances currently eligible for Rule A2 (`320ms` pause auto-commit),
+    /// used by `AppState` to avoid resetting the timer on identical re-emitted partials.
+    var pendingPunctuatedCommitSignature: String? {
+        let eligible = activeUtterances
+            .filter { isEligibleForPunctuatedCommit($0.value) }
+            .sorted { lhs, rhs in
+                let li = lhs.value.segmentIndex ?? Int.max
+                let ri = rhs.value.segmentIndex ?? Int.max
+                if li != ri { return li < ri }
+                return lhs.key < rhs.key
+            }
+        guard !eligible.isEmpty else { return nil }
+        return eligible
+            .map { "\($0.key):\(combinedUnconsumedText(for: $0.value))" }
+            .joined(separator: "\u{1F}")
     }
 
     init(segments: [CaptionSegment] = [], enablesMicroIntroMerge: Bool = false) {
@@ -83,10 +109,58 @@ struct TranscriptStabilizer: Sendable {
         return true
     }
 
+    /// Promotes stabilized active utterances that end with a true sentence boundary and have zero
+    /// speculative `stash` (called after the `320ms` pause window elapses with no new words).
+    /// Keeps the provider utterance active with `consumedPrefixEnd = rawUtterance.endIndex` so
+    /// subsequent ASR continuations or `.final` events on the same `sentence_id` never duplicate.
+    @discardableResult
+    mutating func promotePunctuatedUtterances(at currentTime: TimeInterval) -> Bool {
+        let eligibleKeys = activeUtterances
+            .filter { isEligibleForPunctuatedCommit($0.value) }
+            .sorted { lhs, rhs in
+                let li = lhs.value.segmentIndex ?? Int.max
+                let ri = rhs.value.segmentIndex ?? Int.max
+                if li != ri { return li < ri }
+                return lhs.key < rhs.key
+            }
+            .map(\.key)
+        guard !eligibleKeys.isEmpty else { return false }
+
+        var promotedAny = false
+        for key in eligibleKeys {
+            guard var utterance = activeUtterances[key],
+                  let index = utterance.segmentIndex,
+                  segments.indices.contains(index),
+                  segments[index].state == .provisional else {
+                continue
+            }
+            let combined = combinedUnconsumedText(for: utterance)
+            guard !combined.isEmpty else { continue }
+            let commitTime = max(segments[index].startedAt, utterance.activeStartedAt, currentTime)
+            segments[index].sourceText = combined
+            segments[index].endedAt = commitTime
+            segments[index].state = .committed
+
+            utterance.segmentIndex = nil
+            utterance.introPrefix = nil
+            utterance.consumedPrefixEnd = utterance.rawUtterance.endIndex
+            utterance.activeStartedAt = commitTime
+            activeUtterances[key] = utterance
+            promotedAny = true
+        }
+        return promotedAny
+    }
+
     mutating func apply(_ event: TranscriptEvent, at currentTime: TimeInterval? = nil) -> [CaptionSegment] {
         switch event {
-        case let .partial(providerSentenceID, text, startedAt):
-            applyPartial(id: providerSentenceID, text: text, startedAt: startedAt, currentTime: currentTime)
+        case let .partial(providerSentenceID, text, startedAt, stablePrefixText):
+            applyPartial(
+                id: providerSentenceID,
+                text: text,
+                startedAt: startedAt,
+                stablePrefixText: stablePrefixText,
+                currentTime: currentTime
+            )
         case let .final(providerSentenceID, text, startedAt, endedAt):
             applyFinal(id: providerSentenceID, text: text, startedAt: startedAt, endedAt: endedAt, currentTime: currentTime)
         default:
@@ -99,10 +173,12 @@ struct TranscriptStabilizer: Sendable {
         id: String,
         text: String,
         startedAt: TimeInterval,
+        stablePrefixText: String?,
         currentTime: TimeInterval?
     ) {
         guard !committedProviderIDs.contains(id) else { return }
         guard let normalizedText = normalized(text) else { return }
+        let resolvedStableUtterance = stablePrefixText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? normalizedText
 
         var utterance: ActiveUtterance
         if var existing = activeUtterances[id] {
@@ -116,12 +192,14 @@ struct TranscriptStabilizer: Sendable {
                 existing.consumedPrefixEnd = normalizedText.startIndex
             }
             existing.rawUtterance = normalizedText
+            existing.rawStableUtterance = resolvedStableUtterance
             utterance = existing
         } else {
             if let adopted = consumeOrPromotePendingMicroIntro(atTimeline: startedAt) {
                 utterance = ActiveUtterance(
                     segmentIndex: adopted.segmentIndex,
                     rawUtterance: normalizedText,
+                    rawStableUtterance: resolvedStableUtterance,
                     startedAt: adopted.startedAt,
                     introPrefix: adopted.text
                 )
@@ -130,6 +208,7 @@ struct TranscriptStabilizer: Sendable {
                 utterance = ActiveUtterance(
                     segmentIndex: newIndex,
                     rawUtterance: normalizedText,
+                    rawStableUtterance: resolvedStableUtterance,
                     startedAt: startedAt
                 )
             }
@@ -193,11 +272,13 @@ struct TranscriptStabilizer: Sendable {
                 existing.consumedPrefixEnd = normalizedText.startIndex
             }
             existing.rawUtterance = normalizedText
+            existing.rawStableUtterance = normalizedText
             utterance = existing
         } else if let adopted = consumeOrPromotePendingMicroIntro(atTimeline: startedAt) {
             utterance = ActiveUtterance(
                 segmentIndex: adopted.segmentIndex,
                 rawUtterance: normalizedText,
+                rawStableUtterance: normalizedText,
                 startedAt: adopted.startedAt,
                 introPrefix: adopted.text
             )
@@ -205,6 +286,7 @@ struct TranscriptStabilizer: Sendable {
             utterance = ActiveUtterance(
                 segmentIndex: nil,
                 rawUtterance: normalizedText,
+                rawStableUtterance: normalizedText,
                 startedAt: startedAt
             )
         }
@@ -274,30 +356,48 @@ struct TranscriptStabilizer: Sendable {
         isFinal: Bool
     ) {
         var guardIterations = 0
-        while guardIterations < 8 {
+        while guardIterations < 16 {
             guardIterations += 1
             let unconsumedRaw = unconsumedSuffix(for: utterance)
             let combined = combinedUnconsumedText(for: utterance)
             guard !combined.isEmpty else { break }
 
-            let duration = max(0, effectiveEnd - utterance.activeStartedAt)
-            let metrics = SmartSegmenter.analyzeText(combined)
-            let reachesHard = duration >= SmartSegmenter.hardDurationLimit || metrics.reachesHardTextLimit
-            let exceedsSoft = duration >= SmartSegmenter.softDurationLimit || metrics.exceedsSoftTextLimit
+            let stableUnconsumed = stableUnconsumedSuffix(for: utterance)
 
-            guard reachesHard || exceedsSoft else { break }
-
-            // On a `.final` event, only split if the segment exceeds the hard limit (or has an interior
-            // natural split that leaves a real remainder), so normal sentences aren't split unnecessarily.
             let split: SmartSegmenter.SplitResult?
-            if reachesHard {
-                split = SmartSegmenter.findSplit(in: unconsumedRaw, hard: true)
+            if !isFinal,
+               let completedSentenceSplit = SmartSegmenter.findCompletedSentenceSplit(
+                   in: stableUnconsumed,
+                   fullUnconsumedText: unconsumedRaw,
+                   introPrefix: utterance.introPrefix
+               ) {
+                split = completedSentenceSplit
             } else {
-                let candidate = SmartSegmenter.findSplit(in: unconsumedRaw, hard: false)
-                if isFinal, candidate?.remainderText.isEmpty == true {
-                    split = nil
+                let duration = max(0, effectiveEnd - utterance.activeStartedAt)
+                let metrics = SmartSegmenter.analyzeText(combined)
+                let reachesHard = duration >= SmartSegmenter.hardDurationLimit || metrics.reachesHardTextLimit
+                let exceedsSoft = duration >= SmartSegmenter.softDurationLimit || metrics.exceedsSoftTextLimit
+
+                guard reachesHard || exceedsSoft else { break }
+
+                if reachesHard {
+                    let stableMetrics = SmartSegmenter.analyzeText(stableUnconsumed)
+                    let hasSubstantialStable = !stableUnconsumed.isEmpty
+                        && (stableMetrics.latinWordCount >= 4 || stableMetrics.cjkCharCount >= 8)
+                    if !isFinal, hasSubstantialStable,
+                       let stableHardSplit = SmartSegmenter.findSplit(in: stableUnconsumed, hard: true) {
+                        split = stableHardSplit
+                    } else {
+                        split = SmartSegmenter.findSplit(in: unconsumedRaw, hard: true)
+                    }
                 } else {
-                    split = candidate
+                    let softSource = isFinal ? unconsumedRaw : stableUnconsumed
+                    let candidate = softSource.isEmpty ? nil : SmartSegmenter.findSplit(in: softSource, hard: false)
+                    if isFinal, candidate?.remainderText.isEmpty == true {
+                        split = nil
+                    } else {
+                        split = candidate
+                    }
                 }
             }
 
@@ -313,8 +413,8 @@ struct TranscriptStabilizer: Sendable {
                 break
             }
 
-            let totalChars = max(1, leadingFullText.count + split.remainderText.count)
-            let ratio = Double(leadingFullText.count) / Double(totalChars)
+            let totalChars = max(1, combined.count)
+            let ratio = min(1.0, Double(leadingFullText.count) / Double(totalChars))
             let splitTime = utterance.activeStartedAt
                 + max(0, effectiveEnd - utterance.activeStartedAt) * ratio
 
@@ -337,6 +437,7 @@ struct TranscriptStabilizer: Sendable {
 
             // Advance `consumedPrefixEnd` monotonically inside `rawUtterance`.
             utterance.introPrefix = nil
+            let previousConsumed = utterance.consumedPrefixEnd
             utterance.consumedPrefixEnd = advanceConsumedIndex(
                 in: utterance.rawUtterance,
                 from: utterance.consumedPrefixEnd,
@@ -344,7 +445,7 @@ struct TranscriptStabilizer: Sendable {
             )
             utterance.activeStartedAt = max(utterance.activeStartedAt, splitTime)
 
-            if split.remainderText.isEmpty {
+            guard utterance.consumedPrefixEnd > previousConsumed else {
                 break
             }
         }
@@ -365,6 +466,52 @@ struct TranscriptStabilizer: Sendable {
     private func unconsumedSuffix(for utterance: ActiveUtterance) -> String {
         let clamped = min(max(utterance.consumedPrefixEnd, utterance.rawUtterance.startIndex), utterance.rawUtterance.endIndex)
         return utterance.rawUtterance[clamped...].trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private func stableUnconsumedSuffix(for utterance: ActiveUtterance) -> String {
+        guard !utterance.rawStableUtterance.isEmpty else { return "" }
+        if utterance.rawStableUtterance == utterance.rawUtterance {
+            return unconsumedSuffix(for: utterance)
+        }
+        let clamped = min(
+            max(utterance.consumedPrefixEnd, utterance.rawUtterance.startIndex),
+            utterance.rawUtterance.endIndex
+        )
+        if utterance.rawUtterance.hasPrefix(utterance.rawStableUtterance) {
+            let stableEnd = utterance.rawUtterance.index(
+                utterance.rawUtterance.startIndex,
+                offsetBy: utterance.rawStableUtterance.count
+            )
+            guard clamped < stableEnd else { return "" }
+            return utterance.rawUtterance[clamped..<stableEnd]
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if clamped == utterance.rawUtterance.startIndex {
+            return utterance.rawStableUtterance
+        }
+        let mapped = SmartSegmenter.remapConsumedPrefixIndex(
+            oldUtterance: utterance.rawUtterance,
+            oldConsumed: clamped,
+            newUtterance: utterance.rawStableUtterance
+        )
+        guard mapped < utterance.rawStableUtterance.endIndex else { return "" }
+        return utterance.rawStableUtterance[mapped...]
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private func isEligibleForPunctuatedCommit(_ utterance: ActiveUtterance) -> Bool {
+        guard let index = utterance.segmentIndex,
+              segments.indices.contains(index),
+              segments[index].state == .provisional else {
+            return false
+        }
+        let unconsumedRaw = unconsumedSuffix(for: utterance)
+        guard !unconsumedRaw.isEmpty else { return false }
+        let stableUnconsumed = stableUnconsumedSuffix(for: utterance)
+        guard stableUnconsumed == unconsumedRaw else { return false }
+        let combined = SmartSegmenter.joinSegmentsSmoothly(utterance.introPrefix ?? "", unconsumedRaw)
+        guard SmartSegmenter.endsWithRealSentenceBoundary(combined) else { return false }
+        return SmartSegmenter.analyzeText(combined).isSubstantialSentenceForAutoCommit
     }
 
     private func combinedUnconsumedText(for utterance: ActiveUtterance) -> String {

@@ -64,6 +64,7 @@ struct DebugFixtureScript: Codable, Sendable {
         var rawJSON: String?
         var sentenceID: Int?
         var text: String?
+        var stashText: String?
         var beginTimeMS: Int?
         var endTimeMS: Int?
         var sentenceEnd: Bool?
@@ -686,6 +687,7 @@ actor FixtureAliyunWebSocketTransport: AliyunWebSocketTransport {
             payload: .init(output: .init(sentence: .init(
                 sentenceID: event.sentenceID,
                 text: event.text,
+                stash: event.stashText.map { .init(text: $0) },
                 beginTime: event.beginTimeMS,
                 endTime: event.endTimeMS,
                 sentenceEnd: event.sentenceEnd,
@@ -779,8 +781,13 @@ actor FixtureAliyunWebSocketTransport: AliyunWebSocketTransport {
         }
 
         struct Sentence: Encodable {
+            struct Stash: Encodable {
+                let text: String
+            }
+
             let sentenceID: Int?
             let text: String?
+            let stash: Stash?
             let beginTime: Int?
             let endTime: Int?
             let sentenceEnd: Bool?
@@ -789,6 +796,7 @@ actor FixtureAliyunWebSocketTransport: AliyunWebSocketTransport {
             enum CodingKeys: String, CodingKey {
                 case sentenceID = "sentence_id"
                 case text
+                case stash
                 case beginTime = "begin_time"
                 case endTime = "end_time"
                 case sentenceEnd = "sentence_end"

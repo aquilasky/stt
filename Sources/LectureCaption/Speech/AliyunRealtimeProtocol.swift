@@ -179,19 +179,30 @@ enum AliyunRealtimeProtocol {
                     events.append(.partial(
                         providerSentenceID: String(stashSentenceID),
                         text: stashText,
-                        startedAt: stashStartedAt
+                        startedAt: stashStartedAt,
+                        stablePrefixText: ""
                     ))
                 }
                 return events
             }
 
             let stashText = rawStash?.text ?? sentence.stashText ?? output.stashText
-            let combinedText = ((sentence.text ?? "") + (stashText ?? ""))
+            let rawSentenceText = sentence.text ?? ""
+            let combinedText = (rawSentenceText + (stashText ?? ""))
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             guard !combinedText.isEmpty else {
                 return []
             }
-            return [.partial(providerSentenceID: id, text: combinedText, startedAt: startedAt)]
+            let hasNonEmptyStash = !(stashText?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+            let stablePrefixText: String? = hasNonEmptyStash
+                ? rawSentenceText.trimmingCharacters(in: .whitespacesAndNewlines)
+                : nil
+            return [.partial(
+                providerSentenceID: id,
+                text: combinedText,
+                startedAt: startedAt,
+                stablePrefixText: stablePrefixText
+            )]
         default:
             return []
         }
